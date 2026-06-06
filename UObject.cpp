@@ -1,24 +1,27 @@
 // ============================================================================
-//  MiniUObject - Step 2: UObject 实现（升级版）
+//  MiniUObject - Step 3: UObject 实现（GUObjectArray 接入版）
 // ----------------------------------------------------------------------------
-//  关键改动：
-//    + StaticClass() 用"函数内局部静态" 实现 UObject 类型元数据
-//    + 构造时若未传 ClassPrivate，自动用 StaticClass() 兜底
-//    + IsA() 委托给 UClass::IsChildOf()
-//    + DumpObject 现在能打印真正的类名了
+//  Step 3 的改动：
+//    + 构造函数：InternalIndex 改为从 GUObjectArray.AllocateUObjectIndex 获取
+//                —— 不再用 Step 1/2 那个简单的全局自增计数器
+//    + 析构函数：自动调 GUObjectArray.FreeUObjectIndex 注销
+//    + 删除 AllocateInternalIndex（废弃）
+//
+//  这意味着从此刻起，**所有 UObject 实例都集中受管**：
+//      - GUObjectArray.GetNumLiveObjects() 知道一共活着几个
+//      - 通过 IndexToObject(N) 能反查到对象
+//      - GC 能遍历所有对象（Step 6 用）
 // ============================================================================
 
 #include "UObject.h"
-#include "UClass.h"   // 这一步真正用到 UClass 了，必须 include
+#include "UClass.h"
+#include "UObjectArray.h"
 
 #include <iostream>
 
 // ----------------------------------------------------------------------------
 // UObject::StaticClass()
-//   这是整套反射系统的"奇点"：
-//   - 首次调用时构造一个 UClass，描述 "UObject 类型本身"
-//   - 由于是函数内 static，C++11 起线程安全
-//   - SuperClass 传 nullptr，因为 UObject 是继承链顶
+//   函数内 static —— 反射系统的"奇点"，不变
 // ----------------------------------------------------------------------------
 UClass* UObject::StaticClass()
 {
@@ -27,24 +30,17 @@ UClass* UObject::StaticClass()
 }
 
 // ----------------------------------------------------------------------------
-// 全局自增 ID（同 Step 1）
-// ----------------------------------------------------------------------------
-int32_t UObject::AllocateInternalIndex()
-{
-    static int32_t GNextIndex = 0;
-    return GNextIndex++;
-}
-
-// ----------------------------------------------------------------------------
 // 构造
-//   细节：InClass 没传时用 StaticClass() 兜底
-//   —— 这意味着 "UObject Foo" 创建出来的对象 GetClass() 一定不是 nullptr
+//   InternalIndex 现在来自 GUObjectArray，不再是简单计数器
 // ----------------------------------------------------------------------------
 UObject::UObject(const std::string& InName, UClass* InClass)
-    : InternalIndex(AllocateInternalIndex())
+    : InternalIndex(-1)   // 先占位，下面登记后写入
     , ClassPrivate(InClass ? InClass : StaticClass())
     , NamePrivate(InName)
 {
+    // 把自己登记到全局对象表
+    InternalIndex = GUObjectArray.AllocateUObjectIndex(this);
+
     std::cout << "[UObject] +Construct  #" << InternalIndex
               << "  Name=" << NamePrivate
               << "  Class=" << ClassPrivate->GetClassName()
@@ -53,6 +49,7 @@ UObject::UObject(const std::string& InName, UClass* InClass)
 
 // ----------------------------------------------------------------------------
 // 析构
+//   自动从全局对象表注销
 // ----------------------------------------------------------------------------
 UObject::~UObject()
 {
@@ -60,23 +57,21 @@ UObject::~UObject()
               << "  Name=" << NamePrivate
               << "  Class=" << (ClassPrivate ? ClassPrivate->GetClassName() : "<null>")
               << std::endl;
+
+    GUObjectArray.FreeUObjectIndex(this);
 }
 
 // ----------------------------------------------------------------------------
-// IsA —— 运行期类型判断
-//   语义：本对象是 SomeClass 或其派生吗？
+// IsA —— 委托给 UClass::IsChildOf
 // ----------------------------------------------------------------------------
 bool UObject::IsA(const UClass* SomeClass) const
 {
-    if (!ClassPrivate || !SomeClass)
-    {
-        return false;
-    }
+    if (!ClassPrivate || !SomeClass) return false;
     return ClassPrivate->IsChildOf(SomeClass);
 }
 
 // ----------------------------------------------------------------------------
-// DumpObject —— 终于能打印真实类名了
+// DumpObject
 // ----------------------------------------------------------------------------
 void UObject::DumpObject() const
 {
