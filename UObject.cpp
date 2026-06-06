@@ -1,64 +1,87 @@
 // ============================================================================
-//  MiniUObject - Step 1: UObject 实现
+//  MiniUObject - Step 2: UObject 实现（升级版）
 // ----------------------------------------------------------------------------
-//  这一步刻意保持极简：
-//      - 构造时分配一个全局唯一的 InternalIndex
-//      - 析构时打印一条日志，让我们能直观看到对象生命周期
-//      - DumpObject 打印对象身份信息
-//
-//  对应 UE 源码：Engine/Source/Runtime/CoreUObject/Private/UObject/UObjectBase.cpp
+//  关键改动：
+//    + StaticClass() 用"函数内局部静态" 实现 UObject 类型元数据
+//    + 构造时若未传 ClassPrivate，自动用 StaticClass() 兜底
+//    + IsA() 委托给 UClass::IsChildOf()
+//    + DumpObject 现在能打印真正的类名了
 // ============================================================================
 
 #include "UObject.h"
-// 注意：这里我们故意不 include "UClass.h"
-//   因为 Step 1 只用到 UClass*（指针），前置声明就够了。
-//   Step 2 真正用到 UClass 的成员（比如 GetClassName()）时再 include。
+#include "UClass.h"   // 这一步真正用到 UClass 了，必须 include
 
 #include <iostream>
 
 // ----------------------------------------------------------------------------
-// 全局自增 ID
-//   UE 里这个事由 GUObjectArray 做，Step 4 我们会替换成真正的对象表
+// UObject::StaticClass()
+//   这是整套反射系统的"奇点"：
+//   - 首次调用时构造一个 UClass，描述 "UObject 类型本身"
+//   - 由于是函数内 static，C++11 起线程安全
+//   - SuperClass 传 nullptr，因为 UObject 是继承链顶
+// ----------------------------------------------------------------------------
+UClass* UObject::StaticClass()
+{
+    static UClass Instance("Object", /*SuperClass=*/nullptr);
+    return &Instance;
+}
+
+// ----------------------------------------------------------------------------
+// 全局自增 ID（同 Step 1）
 // ----------------------------------------------------------------------------
 int32_t UObject::AllocateInternalIndex()
 {
-    // 函数内静态变量 —— 线程不安全，但 Step 1 单线程足够
     static int32_t GNextIndex = 0;
     return GNextIndex++;
 }
 
 // ----------------------------------------------------------------------------
-// 构造函数
+// 构造
+//   细节：InClass 没传时用 StaticClass() 兜底
+//   —— 这意味着 "UObject Foo" 创建出来的对象 GetClass() 一定不是 nullptr
 // ----------------------------------------------------------------------------
 UObject::UObject(const std::string& InName, UClass* InClass)
     : InternalIndex(AllocateInternalIndex())
-    , ClassPrivate(InClass)
+    , ClassPrivate(InClass ? InClass : StaticClass())
     , NamePrivate(InName)
 {
     std::cout << "[UObject] +Construct  #" << InternalIndex
               << "  Name=" << NamePrivate
-              << "  Class=" << (ClassPrivate ? "<set>" : "<null>")
+              << "  Class=" << ClassPrivate->GetClassName()
               << std::endl;
 }
 
 // ----------------------------------------------------------------------------
-// 析构函数
+// 析构
 // ----------------------------------------------------------------------------
 UObject::~UObject()
 {
     std::cout << "[UObject] -Destruct   #" << InternalIndex
               << "  Name=" << NamePrivate
+              << "  Class=" << (ClassPrivate ? ClassPrivate->GetClassName() : "<null>")
               << std::endl;
 }
 
 // ----------------------------------------------------------------------------
-// DumpObject —— 打印对象身份
-//   Step 2 之后 ClassPrivate 才真正能拿到类名，这里先做兼容处理
+// IsA —— 运行期类型判断
+//   语义：本对象是 SomeClass 或其派生吗？
+// ----------------------------------------------------------------------------
+bool UObject::IsA(const UClass* SomeClass) const
+{
+    if (!ClassPrivate || !SomeClass)
+    {
+        return false;
+    }
+    return ClassPrivate->IsChildOf(SomeClass);
+}
+
+// ----------------------------------------------------------------------------
+// DumpObject —— 终于能打印真实类名了
 // ----------------------------------------------------------------------------
 void UObject::DumpObject() const
 {
     std::cout << "[#" << InternalIndex << "] "
-              << "Class=" << (ClassPrivate ? "<UClass>" : "<null>")
+              << "Class=" << (ClassPrivate ? ClassPrivate->GetClassName() : "<null>")
               << "  Name=" << NamePrivate
               << std::endl;
 }
