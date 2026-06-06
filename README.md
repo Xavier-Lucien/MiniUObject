@@ -5,25 +5,54 @@
 
 ## 学习路线
 
-| Step | 主题 | 学到的概念 |
-|------|------|-----------|
-| 1 | 最小 UObject 基类 | 对象身份（Name / Index / Class）|
-| 2 | UClass 类型元数据 | 类型即对象（metaclass）|
-| 3 | 静态注册器 + UCLASS 宏 | UE 启动期的 `Z_Construct_*` 机制 |
-| 4 | NewObject + GUObjectArray | 对象工厂 + 全局对象表 |
-| 5 | FProperty 属性反射 | UPROPERTY 的本质 |
-| 6 | ClassDefaultObject (CDO) | 默认值的来源 |
-| 7 | 简易 GC（Mark & Sweep）| UE GC 的核心思想 |
-| 8 | 基于反射的序列化（FArchive）| 反射与序列化的耦合 |
+| Step | 主题 | 核心问题 |
+|------|------|---------|
+| 1 | 最小 UObject 基类 | 一个对象的"身份"由什么定义？ |
+| 2 | UClass 类型元数据 | 怎么用对象描述"类"？ |
+| 3 | GUObjectArray + NewObject | 怎么把所有对象集中管理？ |
+| 4 | FProperty 属性反射 | 类怎么知道"我有哪些字段"？ |
+| 5 | ClassDefaultObject (CDO) | 字段默认值从哪里来？ |
+| 6 | 简易 GC（Mark & Sweep）| 怎么不用手写 delete？ |
+| 7 | 反射驱动序列化（FArchive）| 怎么把对象存到磁盘 / 网络？ |
+| 8（可选） | UCLASS / GENERATED_BODY 宏包装 | 把样板代码用宏包起来 |
+
+**核心原则**：先把 UObject 的 5 个核心机制（UClass、GUObjectArray、FProperty、GC、序列化）用最朴素的方式做出来 —— 不引入任何宏。所有派生类都手写 `StaticClass()`、手写属性注册。
+
+**为什么不一开始就上宏？** 宏只是"使用便利性"的糖衣，不是 UObject 系统的本质。先看清裸机制，再回头加宏，才会真的理解"宏在帮我做什么"。
 
 ## 编译运行
 
-```bash
-g++ -std=c++17 main.cpp UObject.cpp -o main.exe
-./main.exe
+本项目用 CMake 构建，加新 `.cpp` 不用改任何脚本（CMake 自动发现源文件）。
+
+### 第一次：configure（生成构建脚本）
+
+```powershell
+cmake -S . -B build -G "MinGW Makefiles"
 ```
 
-(后续 Step 加入新的 .cpp 后，把它们也加到编译命令里。)
+`-G` 选生成器：
+- Windows + MinGW（本仓库默认）：`"MinGW Makefiles"`
+- Windows + Visual Studio：`"Visual Studio 17 2022"`
+- 跨平台 Ninja：`Ninja`（更快，需先装 ninja）
+
+### 之后每次：增量编译 + 运行
+
+```powershell
+cmake --build build
+.\main.exe
+```
+
+新增 / 修改 `.cpp` 后**只跑 `cmake --build build`** 就够了，不用重新 configure（CMakeLists.txt 里启用了 `CONFIGURE_DEPENDS`，新文件会被自动收集）。
+
+### 在终端看完整输出（PowerShell 偶尔会截显）
+
+```powershell
+.\main.exe > out.txt 2>&1 ; type out.txt   # 重定向到文件，绝不丢内容
+.\main.exe | more                          # 分页显示
+cmd /c "main.exe & pause"                  # 用 cmd 跑，渲染最稳
+```
+
+(后续 Step 加入新的 .cpp 后，CMake 会自动收集，不用改任何东西。)
 
 ## 设计原则
 
@@ -31,11 +60,29 @@ g++ -std=c++17 main.cpp UObject.cpp -o main.exe
 - **命名风格故意贴近 UE 源码**（`ClassPrivate` / `NamePrivate` / `InternalIndex` 等），方便对照阅读 `Engine/Source/Runtime/CoreUObject/`。
 - **简化但不歪曲**：用 `std::string` 替代 `FName`、用裸指针替代 `TObjectPtr`，但核心机制（反射、CDO、GC、序列化）和 UE 原版保持同构。
 
+## 参考的真实 UE 源码（UE 5.6）
+
+本仓库每一步都对照真实引擎源码学习。本机引擎根目录：
+`D:\Program Files\Epic Games\UE_5.6\Engine`
+
+关键文件按学习路线排列：
+
+| 我们的 Step | UE 真实源码（CoreUObject 模块）|
+|------------|------|
+| Step 1 / 2 | `Public/UObject/UObjectBase.h` `Public/UObject/Object.h` `Public/UObject/Class.h` |
+| Step 3 | `Public/UObject/UObjectArray.h` `Public/UObject/UObjectGlobals.h` |
+| Step 4 | `Public/UObject/UnrealType.h` `Public/UObject/PropertyTag.h` |
+| Step 5 | `Class.cpp::CreateDefaultObject` `Object.cpp::PostInitProperties` |
+| Step 6 | `Private/UObject/GarbageCollection.cpp` `Public/UObject/ReferenceToken.h` |
+| Step 7 | `Public/Serialization/Archive.h` `Private/UObject/Obj.cpp::Serialize` |
+| Step 8 | `Public/UObject/ObjectMacros.h`（`UCLASS` `GENERATED_BODY` 宏）|
+
 ## ⚠️ 与真实 UE 的已知差异（会在后续 Step 修复）
 
 | 差异 | 原因 | 修复时机 |
 |------|------|---------|
-| `UClass` 暂时不继承 `UObject` | UE 真实结构是 `UClass : UStruct : UField : UObject`，但要让 UClass 是 UObject，先需要 `GUObjectArray` 才能给它分配 InternalIndex；这是经典的"鸡生蛋"问题，UE 自己也是用"特殊构造 + 启动期回填" 解决的。我们等 Step 4 GUObjectArray 就绪后再让 UClass 继承 UObject。 | Step 4 末尾 |
-| 派生类的 `ClassPrivate` 在基类构造时被钉死 | 需要 `UCLASS()` 宏在每层构造函数把自己的 `StaticClass()` 一路传下去 | Step 3 |
+| `UClass` 暂时不继承 `UObject` | UE 真实结构是 `UClass : UStruct : UField : UObject`，但要让 UClass 是 UObject，先需要 `GUObjectArray` 才能给它分配 InternalIndex；这是经典的"鸡生蛋"问题，UE 自己也是用"特殊构造 + 启动期回填" 解决的。 | Step 3 末尾或之后 |
+| 派生类的 `ClassPrivate` 在基类构造时被钉死 | 需要在派生类构造函数尾部手动纠正 / 或交给 NewObject 在分配阶段写对 | Step 3（NewObject 实装时一起处理）|
 | 没有 `FName` 字符串池 | 用 `std::string` 顶替，原理一致（字符串池里的索引），不影响理解反射 | 后续可选 |
-| 没有 `TObjectPtr` 弱引用 | 直接用裸指针，GC 阶段（Step 7）会引入引用追踪 | Step 7 |
+| 没有 `TObjectPtr` 弱引用 | 直接用裸指针，GC 阶段会引入引用追踪 | Step 6 |
+| 没有 `UCLASS / GENERATED_BODY` 宏 | 故意不引入，先看清裸机制 | Step 8（可选）|
