@@ -16,6 +16,7 @@
 #include "UObject.h"
 #include "UClass.h"
 #include "UObjectArray.h"
+#include "FProperty.h"
 
 #include <iostream>
 
@@ -129,12 +130,66 @@ bool UObject::IsA(const UClass* SomeClass) const
 }
 
 // ----------------------------------------------------------------------------
-// DumpObject
+// DumpObject —— Step 4 起改为【反射驱动】
+//
+//   对比 Step 1–3 的版本：
+//
+//       // 老版本 —— 一段代码只能打印 UObject 自己定义的字段
+//       std::cout << "[#" << InternalIndex << "] "
+//                 << "Class=" << ClassPrivate->GetClassName()
+//                 << "  Name=" << NamePrivate << std::endl;
+//
+//   新版本除了头部那行身份信息，会沿 UClass 继承链把每一层声明的 FProperty
+//   都打印出来 —— 这段代码不知道 AMyCharacter / APawn / 任何具体派生类，
+//   但它能把它们的所有字段值都打出来。这就是反射"驱动行为"的最简形态：
+//
+//       同一段代码（DumpObject）→ 处理任意 UObject 派生类的任意字段
+//
+//   后续 Step 用同样的模式：
+//       Step 5 CDO    : 遍历 FProperty 把字段拷成默认值
+//       Step 6 GC     : 遍历 FObjectProperty 找出引用，标记可达
+//       Step 7 序列化 : 遍历 FProperty 把每个字段的字节写到 FArchive
 // ----------------------------------------------------------------------------
 void UObject::DumpObject() const
 {
     std::cout << "[#" << InternalIndex << "] "
-              << "Class=" << (ClassPrivate ? ClassPrivate->GetClassName() : "<null>")
-              << "  Name=" << NamePrivate
+              << (ClassPrivate ? ClassPrivate->GetClassName() : std::string("<null>"))
+              << " '" << NamePrivate << "'"
               << std::endl;
+
+    DumpPropertiesRecursive(ClassPrivate);
+}
+
+// ----------------------------------------------------------------------------
+// DumpPropertiesRecursive —— 从根类往下打印 FProperty
+//
+//   策略：先递归到祖先（UObject），再打印当前层的字段。这样输出顺序是
+//          UObject 的字段（如果有）
+//          ↳ AActor 的字段（如果有）
+//          ↳ AMyCharacter 的字段
+//        符合人类"先看到继承下来的，再看到子类追加的"阅读直觉。
+//
+//   注意：这一层没有缩进区分继承层级。原因是 UObject 反射主要给程序看，
+//        显示层级反而干扰。如果想看属于哪一层，可以用 GetClass()->GetProperties()
+//        各自调用。
+// ----------------------------------------------------------------------------
+void UObject::DumpPropertiesRecursive(const UClass* Cls) const
+{
+    if (!Cls)
+    {
+        return;
+    }
+
+    // 先打父类的字段
+    DumpPropertiesRecursive(Cls->GetSuperClass());
+
+    // 再打自己声明的
+    for (FProperty* P : Cls->GetProperties())
+    {
+        if (!P) continue;
+        std::cout << "    " << P->GetName()
+                  << " : " << P->GetPropertyTypeName()
+                  << " = " << P->GetValueAsString(this)
+                  << std::endl;
+    }
 }

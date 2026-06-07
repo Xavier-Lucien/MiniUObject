@@ -1,22 +1,45 @@
 // ============================================================================
-//  MiniUObject - Step 3: 测试入口（GUObjectArray + NewObject）
+//  MiniUObject - Step 4: FProperty 属性反射 演示
 // ----------------------------------------------------------------------------
 //  这一步要观察的现象：
-//      1) 所有 UObject 实例在创建时都自动登记到 GUObjectArray
-//      2) NewObject<T>() 是创建对象的统一入口（C++ 模板）
-//      3) 析构后槽位会被回收，下次复用 —— 看 InternalIndex 怎么变化
-//      4) GUObjectArray 能反查：给一个 InternalIndex 拿到对象指针
+//
+//      1) 用户类（AMyCharacter）在 StaticClass() 里通过 AddProperty 把
+//         自己的字段【显式注册】到 UClass —— 反射元数据从此存在
+//
+//      2) UObject::DumpObject 不知道 AMyCharacter 这个类型，但能把它的
+//         全部字段（Health / Speed / DisplayName / Target）打印出来
+//         —— 这就是"反射驱动行为"的最简形态
+//
+//      3) FindProperty("Health") 能按名字找到字段，沿继承链向上查 ——
+//         这是后续序列化、网络复制按字段名查找的基础
+//
+//      4) FObjectProperty 演示对象引用：把一个对象的 Target 指向另一个，
+//         反射打印就能看见引用链 —— Step 6 GC 就靠这个发现可达对象
+//
+//  对比 Step 1–3：现在 UClass 不仅"知道自己叫什么、父类是谁"，还知道
+//  "我有哪些字段、每个字段的类型和位置"，反射系统从骨架升级到能驱动行为。
 // ============================================================================
 
 #include "UObject.h"
 #include "UClass.h"
 #include "UObjectArray.h"
 #include "UObjectGlobals.h"
+#include "FProperty.h"
 
 #include <iostream>
+#include <cstddef>   // offsetof
+
+// ----------------------------------------------------------------------------
+// 关掉 -Winvalid-offsetof：UObject 派生类不是 standard-layout（继承自带虚函数
+// 的 UObject），但所有主流编译器都正常实现 offsetof，UE 自己的反射也这么用。
+// 详细说明见 FProperty.h 头注释最末段。
+// ----------------------------------------------------------------------------
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#endif
 
 // ============================================================================
-//  手工定义两个派生类（同 Step 2，反射宏要等 Step 8 才上）
+//  手工定义派生类（同 Step 2/3，反射宏要等 Step 8 才上）
 // ============================================================================
 class AActor : public UObject
 {
@@ -31,98 +54,149 @@ public:
     {}
 };
 
-class APawn : public AActor
+// ============================================================================
+//  AMyCharacter —— Step 4 主角，演示带 4 种字段的反射注册
+//
+//  关键：StaticClass() 第一次被调用时，magic static 构造完 UClass 之后，
+//  紧跟一个 "static bool bInited = []{...}();" lambda —— 这一行也是 magic
+//  static，全程序只跑一次，专门把字段元数据注册到 UClass 上。
+//
+//  这就是 UE 真实 Z_Construct_UClass_AMyCharacter() 的极简等价物：
+//      - 第一次调 StaticClass() → 构造 UClass + 注册所有 FProperty
+//      - 后续调 StaticClass()   → bInited 已是 true，整个 lambda 被跳过
+// ============================================================================
+class AMyCharacter : public AActor
 {
 public:
+    // 普通的 C++ 字段 —— 值就存在这里，反射不改变内存布局
+    int32_t     Health      = 100;
+    float       Speed       = 5.5f;
+    std::string DisplayName = "<unnamed>";
+    UObject*    Target      = nullptr;
+
     static UClass* StaticClass()
     {
-        static UClass Instance("Pawn", AActor::StaticClass());
+        static UClass Instance("MyCharacter", AActor::StaticClass());
+
+        // 字段注册 —— 也是函数内 static，所以只跑一次
+        // lambda 里的 [&] 是为了能引用上面的 Instance
+        static bool bInited = [&]() -> bool
+        {
+            Instance.AddProperty(new FIntProperty   ("Health",
+                offsetof(AMyCharacter, Health)));
+            Instance.AddProperty(new FFloatProperty ("Speed",
+                offsetof(AMyCharacter, Speed)));
+            Instance.AddProperty(new FStrProperty   ("DisplayName",
+                offsetof(AMyCharacter, DisplayName)));
+            Instance.AddProperty(new FObjectProperty("Target",
+                offsetof(AMyCharacter, Target)));
+            return true;
+        }();
+        (void)bInited;   // 防止 -Wunused-variable
+
         return &Instance;
     }
-    APawn(const std::string& InName = "Pawn")
+
+    AMyCharacter(const std::string& InName = "MyChar")
         : AActor(InName)
-    {}
+    {
+        // ⚠️ ClassPrivate 在 AActor 构造时已被钉死成 AActor 的 UClass
+        //    —— 这是 README "已知差异 #2"，会在后续 Step 修复。
+        //    Step 4 演示反射时手动纠正一下，让 GetClass() 能正确返回
+        //    AMyCharacter::StaticClass()，否则 DumpObject 不会走到 MyChar
+        //    自己的字段那一层。
+        ClassPrivate = StaticClass();
+    }
 };
 
 // ============================================================================
-//  辅助：在每个阶段后打印一下 GUObjectArray 状态
-// ============================================================================
-static void DumpArray(const std::string& Label)
-{
-    std::cout << "\n----- GUObjectArray after " << Label << " -----\n";
-    GUObjectArray.DumpAllObjects();
-}
-
 int main()
 {
-
-    std::cout << "===== Step 3: GUObjectArray + NewObject =====\n\n";
-
-    // ------------------------------------------------------------------
-    // Phase 1: 触发 UClass 注册（这些 UClass 不进 GUObjectArray —— 因为
-    //          UClass 暂时还没继承 UObject。等 Step 末尾或后续修正。）
-    // ------------------------------------------------------------------
-    std::cout << "-- Phase 1: trigger UClass registration --\n";
-    std::cout << "&UObject UClass = " << UObject::StaticClass() << "\n";
-    std::cout << "&AActor  UClass = " << AActor::StaticClass()  << "\n";
-    std::cout << "&APawn   UClass = " << APawn::StaticClass()   << "\n";
-    std::cout << "&UObject UClass again = " << UObject::StaticClass() << "\n";
-
-    DumpArray("Phase 1 (no UObjects yet)");
+    std::cout << "===== Step 4: FProperty (reflection-driven dump) =====\n\n";
 
     // ------------------------------------------------------------------
-    // Phase 2: 用 NewObject<T> 创建对象 —— 看到自动登记
+    // Phase 1: 触发 UClass + FProperty 注册
+    //   预期日志：
+    //     [UClass]  +Register  Class=Object Super=<none>
+    //     [UClass]  +Register  Class=Actor  Super=Object
+    //     [UClass]  +Register  Class=MyCharacter Super=Actor
+    //     [UClass]  +Prop      MyCharacter::Health      : int     @offset=...
+    //     [UClass]  +Prop      MyCharacter::Speed       : float   @offset=...
+    //     [UClass]  +Prop      MyCharacter::DisplayName : string  @offset=...
+    //     [UClass]  +Prop      MyCharacter::Target      : Object* @offset=...
     // ------------------------------------------------------------------
-    std::cout << "\n-- Phase 2: NewObject<T> creates and registers --\n";
-    UObject* O1 = NewObject<UObject>("RawObj");
-    AActor*  A1 = NewObject<AActor>("Cube");
-    AActor*  A2 = NewObject<AActor>("Sphere");
-    APawn*   P1 = NewObject<APawn>("Hero");
+    std::cout << "-- Phase 1: trigger UClass + FProperty registration --\n";
+    UClass* MyClass = AMyCharacter::StaticClass();
 
-    DumpArray("Phase 2 (4 objects created)");
+    std::cout << "MyCharacter has " << MyClass->GetProperties().size()
+              << " own-declared properties.\n";
+    MyClass->DumpInheritance();
 
     // ------------------------------------------------------------------
-    // Phase 3: 反查 —— 用 InternalIndex 找回对象
+    // Phase 2: 创建 2 个 AMyCharacter，赋不同字段值
     // ------------------------------------------------------------------
-    std::cout << "\n-- Phase 3: reverse lookup by InternalIndex --\n";
-    for (int32_t i = 0; i < GUObjectArray.GetObjectArrayNum(); ++i)
+    std::cout << "\n-- Phase 2: create characters and assign fields --\n";
+
+    AMyCharacter* Hero = NewObject<AMyCharacter>("Hero");
+    Hero->Health      = 250;
+    Hero->Speed       = 7.25f;
+    Hero->DisplayName = "Conan";
+
+    AMyCharacter* Sidekick = NewObject<AMyCharacter>("Sidekick");
+    Sidekick->Health      = 80;
+    Sidekick->Speed       = 4.0f;
+    Sidekick->DisplayName = "Subotai";
+
+    // ------------------------------------------------------------------
+    // Phase 3: 反射驱动的 DumpObject
+    //   关键看点：DumpObject 这段代码在 UObject.cpp 里，对 AMyCharacter
+    //            一无所知，但能把它的 4 个字段都打印出来。
+    // ------------------------------------------------------------------
+    std::cout << "\n-- Phase 3: reflection-driven DumpObject --\n";
+    Hero->DumpObject();
+    Sidekick->DumpObject();
+
+    // ------------------------------------------------------------------
+    // Phase 4: 按名字反查字段值
+    //   - FindProperty 会沿继承链向上找；MyCharacter 上的 Health 能找到
+    //   - 父类 AActor / UObject 没声明字段，找一个不存在的会返回 nullptr
+    // ------------------------------------------------------------------
+    std::cout << "\n-- Phase 4: FindProperty + GetValueAsString --\n";
+    if (FProperty* HP = MyClass->FindProperty("Health"))
     {
-        UObject* Found = GUObjectArray.IndexToObject(i);
-        if (Found)
-        {
-            std::cout << "  IndexToObject(" << i << ") -> '"
-                      << Found->GetName() << "'\n";
-        }
+        std::cout << "Hero.Health (via reflection) = "
+                  << HP->GetValueAsString(Hero) << "\n";
+        std::cout << "Sidekick.Health (via reflection) = "
+                  << HP->GetValueAsString(Sidekick) << "\n";
+    }
+    if (FProperty* Missing = MyClass->FindProperty("NoSuchField"))
+    {
+        std::cout << "(unexpected) found NoSuchField -> "
+                  << Missing->GetPropertyTypeName() << "\n";
+    }
+    else
+    {
+        std::cout << "FindProperty(\"NoSuchField\") = nullptr (expected)\n";
     }
 
     // ------------------------------------------------------------------
-    // Phase 4: 删除一个对象 —— 看到槽位被回收
+    // Phase 5: 让 Hero 的 Target 指向 Sidekick，再 Dump 看引用
+    //   这是 Step 6 GC 的预演 —— GC 就是靠遍历 FObjectProperty 找出
+    //   "我引用了谁"，从 Root 出发标记可达。
     // ------------------------------------------------------------------
-    std::cout << "\n-- Phase 4: DeleteObject frees a slot --\n";
-    DeleteObject(A1);
-    A1 = nullptr;
-
-    DumpArray("Phase 4 (deleted #" + std::to_string(1) + ")");
-
-    // ------------------------------------------------------------------
-    // Phase 5: 再创建一个 —— 看到回收的槽位被复用
-    //   （注意新对象的 InternalIndex 应该是刚才被空出来的那个）
-    // ------------------------------------------------------------------
-    std::cout << "\n-- Phase 5: new object reuses the freed slot --\n";
-    APawn* P2 = NewObject<APawn>("Enemy");
-
-    DumpArray("Phase 5 (slot reused)");
+    std::cout << "\n-- Phase 5: object reference via FObjectProperty --\n";
+    Hero->Target = Sidekick;
+    Hero->DumpObject();
 
     // ------------------------------------------------------------------
-    // Phase 6: 全部清理
+    // Phase 6: 清理
     // ------------------------------------------------------------------
     std::cout << "\n-- Phase 6: cleanup --\n";
-    DeleteObject(O1);
-    DeleteObject(A2);
-    DeleteObject(P1);
-    DeleteObject(P2);
+    DeleteObject(Hero);
+    DeleteObject(Sidekick);
 
-    DumpArray("Phase 6 (all freed)");
+    std::cout << "\n----- GUObjectArray after cleanup -----\n";
+    GUObjectArray.DumpAllObjects();
 
     std::cout << "\n===== End =====\n";
     std::cout << "\nPress Enter to exit...";

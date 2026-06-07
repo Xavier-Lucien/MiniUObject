@@ -77,6 +77,15 @@ public:
 
     virtual void DumpObject() const;
 
+private:
+    // ------------------------------------------------------------------
+    // DumpPropertiesRecursive —— 递归打印继承链上每一层声明的字段
+    //   实现细节见 UObject.cpp。这里只是个内部 helper，不公开。
+    //   设计上从根类（UObject）向下打印，让"祖先字段在前 / 子类追加字段在后"
+    //   的人类阅读顺序成立。
+    // ------------------------------------------------------------------
+    void DumpPropertiesRecursive(const UClass* Cls) const;
+
 protected:
     int32_t      InternalIndex;
     // ★ ClassPrivate：指向 T::StaticClass() 返回的那块全程序唯一的 UClass slot。
