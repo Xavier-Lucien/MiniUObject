@@ -55,6 +55,7 @@ static void DumpArray(const std::string& Label)
 
 int main()
 {
+
     std::cout << "===== Step 3: GUObjectArray + NewObject =====\n\n";
 
     // ------------------------------------------------------------------
@@ -62,9 +63,10 @@ int main()
     //          UClass 暂时还没继承 UObject。等 Step 末尾或后续修正。）
     // ------------------------------------------------------------------
     std::cout << "-- Phase 1: trigger UClass registration --\n";
-    UObject::StaticClass();
-    AActor::StaticClass();
-    APawn::StaticClass();
+    std::cout << "&UObject UClass = " << UObject::StaticClass() << "\n";
+    std::cout << "&AActor  UClass = " << AActor::StaticClass()  << "\n";
+    std::cout << "&APawn   UClass = " << APawn::StaticClass()   << "\n";
+    std::cout << "&UObject UClass again = " << UObject::StaticClass() << "\n";
 
     DumpArray("Phase 1 (no UObjects yet)");
 

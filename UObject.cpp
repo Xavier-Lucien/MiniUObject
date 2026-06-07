@@ -21,7 +21,65 @@
 
 // ----------------------------------------------------------------------------
 // UObject::StaticClass()
-//   函数内 static —— 反射系统的"奇点"，不变
+//   函数内 static —— 反射系统的"奇点"
+// ----------------------------------------------------------------------------
+//
+//  ★ 这一行 `static UClass Instance("Object", nullptr);` 是整个反射系统能跑起来
+//    的根。它用 C++ 一个看似不起眼的语法（函数内 static 局部变量，俗称 "magic
+//    static"）一举解决了 3 个棘手问题：
+//
+//    [1] Lazy 创建 —— 第一次调用 StaticClass() 才构造 UClass，没用过的类零开销。
+//    [2] 全程序唯一 —— 编译器在 .data 段为这一行分配【一块固定地址的 UClass 内存】
+//                     （我们叫它 "slot"），这块内存的地址在编译期就钉死了。
+//    [3] 线程安全 + 终生只构造一次 —— C++11 标准 [stmt.dcl]/4 明确规定：
+//                     函数内 static 变量的初始化由编译器插入"初始化保护代码"，
+//                     第一个执行到这一行的线程负责构造，其余线程阻塞等待。
+//
+//  ★ 反直觉重点："多次调用 StaticClass()" 不会"多次构造 UClass"！
+//
+//      第 1 次调 UObject::StaticClass():
+//          if (!already_inited) {
+//              在 slot_O 这个固定地址上构造 UClass("Object", nullptr);  // ← 唯一一次
+//              already_inited = true;
+//          }
+//          return &slot_O;
+//
+//      第 2、3、N 次调 UObject::StaticClass():
+//          if (false) { ... }                 // ← 整段被跳过
+//          return &slot_O;                    // ← 永远是同一个地址
+//
+//      用 out.txt 验证：整个程序 `[UClass] +Register Class=Object` 这一行
+//      只出现 1 次，但实际上 UObject::StaticClass() 被构造函数多次调用过。
+//
+//  ★ 各派生类的 StaticClass 函数为什么互不冲突？
+//
+//      AActor::StaticClass / APawn::StaticClass / UObject::StaticClass
+//      是【三个不同的函数】，编译器为它们各自生成独立的代码、各自的 static
+//      变量在 .data 段拥有【各自独立的内存槽】（slot_O / slot_A / slot_P），
+//      地址在编译期就互不相同。所以哪怕函数体写得一模一样，也指向不同 UClass。
+//      这就是"靠地址区分类身份"的真正机制。详见 main.cpp 中的 ASCII 内存图。
+//
+//  ★ 递归触发链 —— 反射系统启动期是这样"自展开"的：
+//
+//      调 AActor::StaticClass()
+//          → 进入 AActor 的 static UClass Instance("Actor", UObject::StaticClass())
+//          → 求 UObject::StaticClass() 的值
+//              → 触发 UObject 的 magic static 第一次执行
+//              → slot_O 上构造 UClass("Object", nullptr)  ← 打印 +Register Object
+//              → 返回 &slot_O
+//          → 用 &slot_O 作为 SuperClass 参数
+//          → slot_A 上构造 UClass("Actor", &slot_O)       ← 打印 +Register Actor
+//          → 返回 &slot_A
+//
+//      整套链条不需要任何"启动器函数"或"全局注册表"——magic static 自己就是。
+//
+//  ★ 为什么不直接 `new UClass("Object", nullptr)`？
+//
+//      因为 new 出来的指针：
+//        - 每次 new 地址都不同 → 不满足"全程序唯一"
+//        - 必须找时机 delete    → 引出生命周期问题
+//        - 谁来调 new、何时调   → 引出启动顺序问题
+//      magic static 一行把这三件事全规避了。
 // ----------------------------------------------------------------------------
 UClass* UObject::StaticClass()
 {
