@@ -1,49 +1,73 @@
 #pragma once
 
 // ============================================================================
-//  MiniUObject - Step 4: UClass 类型元数据（加属性表）
+//  MiniUObject - Step 5: UClass 类型元数据（加 CDO + ClassConstructor）
 // ----------------------------------------------------------------------------
 //  Step 2 引入：让"类"成为运行期可访问的对象 —— "类型即数据 (Type-as-Data)"
 //  Step 4 加上：UClass 能保存自己有哪些字段（FProperty 列表）
+//  Step 5 加上：每个 UClass 拥有【一个 CDO】(ClassDefaultObject) —— 这是
+//               反射系统给"字段默认值"找到的统一存放处。
 //
 //  对应 UE 源码：Engine/Source/Runtime/CoreUObject/Public/UObject/Class.h
+//      typedef void (*ClassConstructorType)(const FObjectInitializer&);  (Class.h:2992)
+//      ClassConstructorType ClassConstructor;                             (Class.h:2996)
+//      TObjectPtr<UObject>  ClassDefaultObject;                           (Class.h:3103)
+//      UObject* GetDefaultObject(bool bCreateIfNeeded = true) const;      (Class.h:3509)
+//      virtual UObject* CreateDefaultObject();                            (Class.h:3881)
 //
-//  当前 UClass 关心 4 件事：
+//  当前 UClass 关心 6 件事（Step 5 新增第 5、6 项）：
 //      1) 类名             —— ClassName
-//      2) 父类指针         —— SuperClass（链式向上构成继承树）
-//      3) 类型判断 IsChildOf —— GC / 反射 / 蓝图 都要用
-//      4) 属性列表         —— Properties（Step 4 新增；只存自己声明的，
-//                              父类的靠 SuperClass 链向上递归找）
+//      2) 父类指针         —— SuperClass
+//      3) 类型判断 IsChildOf
+//      4) 属性列表         —— Properties（Step 4）
+//      5) ClassConstructor —— 函数指针，调它能"为这个 C++ 类造一个实例" (Step 5)
+//      6) ClassDefaultObject —— 类的"模板对象"，懒构造、全程序唯一 (Step 5)
 //
-//  暂未实现（留给后续步骤）：
-//      - 不继承 UObject     （后续 Step；要 GUObjectArray + 启动期回填配合）
-//      - 不存对象大小       （Step 5 CDO 用）
-//      - 不存 CDO          （Step 5）
-//      - 不存构造函数指针   （后续 Step）
+//  ============================================================================
+//  ✦ 什么是 CDO？为什么要这玩意？
 //
-// ⚠️ 关于"UClass 应该继承 UObject" 这件事：
+//  CDO = Class Default Object：每个 UClass 在第一次被使用时构造一个【单例对象】，
+//        作为该类所有未来实例的【字段默认值的载体】。
 //
-//  真实 UE 的继承关系是：
-//      UClass : UStruct : UField : UObject
-//  我们故意让 UClass 不继承 UObject，原因是 UClass-继承-UObject
-//  会引发经典的鸡生蛋问题：
+//        AMyCharacter::StaticClass()->GetDefaultObject()  ← 返回的就是 CDO
+//        类型：AMyCharacter*    名字："Default__MyCharacter"    Flags: RF_ClassDefaultObject
 //
-//      "UClass 实例本身的 ClassPrivate 应该指向哪？" → 指向 UClass 自己
-//      "构造一个 UObject 时要去 GUObjectArray 登记" → GUObjectArray 还没有
+//  现象：
+//        CDO 上的字段默认值 (Health=100, Speed=5.5f, ...) 来自 C++ ctor 写的 init list；
+//        每次 NewObject<AMyCharacter> 都会走"拿到 CDO → 沿 FProperty 链拷一份"。
+//        所以："改 CDO 上的某个字段 → 之后 NewObject 出来的实例自带新默认值"。
 //
-//  UE 自己的解法是：
-//      1) GUObjectArray 先就位（我们 Step 3 已做）
-//      2) 用特殊构造路径硬塞 UObject/UField/UStruct/UClass 的 UClass 实例
-//      3) 启动期"回填" ClassPrivate（UClass 自己的 ClassPrivate 指向自己！）
+//  为什么不直接让"每次 NewObject 时再跑一遍 C++ 默认 ctor"？
+//        因为 UE 还要支持：
+//          - 蓝图改默认值（Blueprint Class）—— 蓝图编辑器修改的就是 CDO 的字段
+//          - 数据资产 (DataAsset) —— 在 Editor 里改字段，本质就是 CDO 状态
+//          - Delta Serialization —— 序列化时只存"和 CDO 不一样的字段"
+//          - PIE 还原默认值 —— 把对象重置回"和 CDO 一致"
+//        这些都需要一个【运行期可读可写的"默认值容器"】，C++ 的硬编码 ctor
+//        不够用。所以 UE 把"默认值"从 C++ 构造函数搬到了 CDO 这个对象上。
 //
-//  我们计划在后续单独的小步里完成这个修复。在那之前，把 UClass 当作
-//  "独立的元数据容器"理解就行。
+//  CDO 与 GUObjectArray：
+//        CDO 也是一个普通 UObject 实例，也走 GUObjectArray 登记，也能被 IsA / Cast
+//        识别。但带 RF_ClassDefaultObject 标志，让 GC / Serialize 等子系统能特殊
+//        对待（GC 把它当根，Delta Serialize 拿它做对比基准）。
+//
+//  CDO 与继承：
+//        每个具体类各有自己的 CDO（AActor 的 CDO ≠ AMyCharacter 的 CDO）。
+//        子 CDO 的字段默认值靠【C++ 构造函数链】自然继承 —— 在 CreateDefaultObject 里：
+//          ① 先递归确保父类 CDO 已构造（目的是让构造顺序可见：父 CDO 先于子 CDO）；
+//          ② 子 CDO 用 ClassConstructor（= new 子类）构造，C++ 先跑父 ctor 再跑子 ctor，
+//             继承字段自动拿到父类默认值，子类还能在自己 ctor 里覆盖它们。
+//        注意：我们【不】在子 CDO 构造完后再从父 CDO 拷字段——那样会把子类 ctor 的
+//        覆盖冲掉，且在纯 C++ ctor 模型下纯属多余（详见 UClass.cpp 第 4 步注释）。
 // ============================================================================
 
 #include <string>
 #include <vector>
+#include <cstdint>
 
 class FProperty;   // Step 4：前置声明，避免循环 include
+class UObject;     // Step 5：CDO / ClassConstructor 都要 UObject*
+enum  EObjectFlags : uint32_t;
 
 // ============================================================================
 //  UClass —— "类的描述对象"（类型即数据）
@@ -80,17 +104,43 @@ class UClass
 {
 public:
     // ------------------------------------------------------------------
-    // 构造：每个类的 StaticClass() 在第一次调用时构造一个 UClass
-    //   - InClassName : 类名字符串
-    //   - InSuperClass: 父类的 UClass*（顶层 UObject 传 nullptr）
+    // ClassConstructorType（Step 5 新增）—— "怎么造一个 T 实例"的函数指针
+    //
+    //   语义：UClass 不知道 T 是什么具体类型（编译期信息已被擦除），
+    //         但只要某人传给它一个能"造一个 T 出来"的小函数，UClass 就能
+    //         在 CreateDefaultObject 里用它生出 CDO。
+    //
+    //   对应 UE：Class.h:2992
+    //       typedef void (*ClassConstructorType)(const FObjectInitializer&);
+    //   UE 真版传 FObjectInitializer 进来，里面装着 (Class, Outer, Name, Flags) 四件套；
+    //   我们极简版直接传四件套。语义完全等同。
+    //
+    //   每个用户类的 StaticClass() 都要把这个函数指针传进来。我们用一个
+    //   小工具 UClass::AddCDOConstructor<T>() 帮用户填，避免每个用户类自己写
+    //   "static UObject* MyCtor(...) { return new T(...); }"。
     // ------------------------------------------------------------------
-    UClass(const std::string& InClassName, UClass* InSuperClass);
+    using ClassConstructorType = UObject* (*)(UClass* InClass,
+                                              const std::string& InName,
+                                              EObjectFlags InFlags);
+
+    // ------------------------------------------------------------------
+    // 构造：每个类的 StaticClass() 在第一次调用时构造一个 UClass
+    //   - InClassName       : 类名字符串
+    //   - InSuperClass      : 父类的 UClass*（顶层 UObject 传 nullptr）
+    //   - InClassConstructor: Step 5 新增，用来造 CDO 的小工厂函数指针
+    // ------------------------------------------------------------------
+    UClass(const std::string& InClassName,
+           UClass*            InSuperClass,
+           ClassConstructorType InClassConstructor = nullptr);
 
     // ------------------------------------------------------------------
     // 析构：把这个 UClass 拥有的 FProperty* 全部 delete
     //   ⚠️ 因为 UClass 实例几乎都活在 magic static 里（StaticClass()），
     //      析构会发生在程序退出阶段，可能晚于 GUObjectArray 等其它静态对象。
     //      Step 4 这里只关心"内存不泄漏"，不假设析构顺序。
+    //   ⚠️ Step 5 注意：CDO 是普通的 UObject* 由 new 创建。我们把 delete CDO
+    //      的责任放在 UClass 析构里，这样不管程序怎么退，每个类的 CDO 都会
+    //      被回收。真实 UE 是交给 GC 处理的（CDO 是 RootSet 的一部分）。
     // ------------------------------------------------------------------
     ~UClass();
 
@@ -131,8 +181,73 @@ public:
     FProperty*                        FindProperty(const std::string& InName) const;
     const std::vector<FProperty*>&    GetProperties() const { return Properties; }
 
+    // ------------------------------------------------------------------
+    // Step 5: CDO API
+    //
+    //   GetDefaultObject(bCreateIfNeeded=true)
+    //     - 懒构造入口：CDO 还没造就先造，造了直接返回。
+    //     - 对应 UE：Class.h:3509
+    //         UObject* GetDefaultObject(bool bCreateIfNeeded = true) const
+    //         {
+    //             if (ClassDefaultObject == nullptr && bCreateIfNeeded)
+    //                 InternalCreateDefaultObjectWrapper();
+    //             return ClassDefaultObject;
+    //         }
+    //
+    //   CreateDefaultObject()
+    //     - 真正干活：递归造好父类 CDO → 调 ClassConstructor 造自己 → 把
+    //       父 CDO 的字段值"沿继承链拷一份"过来 → 调 PostInitProperties。
+    //     - 对应 UE：Class.cpp:4951 UObject* UClass::CreateDefaultObject()
+    //
+    //   注意：UE 真版 CreateDefaultObject 是 virtual（Class.h:3881），
+    //         给 UBlueprintGeneratedClass 等子类 override（蓝图 CDO 走稍不同
+    //         的路径）。我们没有蓝图类，直接 non-virtual 即可。
+    //
+    //   返回的 CDO 指针所有权仍归 UClass —— 调用方只读引用，绝不 delete。
+    // ------------------------------------------------------------------
+    UObject* GetDefaultObject(bool bCreateIfNeeded = true);
+    UObject* CreateDefaultObject();
+
+    // ------------------------------------------------------------------
+    // SetClassConstructor —— 给已构造的 UClass 补登记 ClassConstructor
+    //
+    //   只在 main.cpp 演示场景里偶尔用到（如果用户类 StaticClass() 写晚了
+    //   ClassConstructor）。一般情况下应该在 UClass 构造时一次性传入，
+    //   就不会用到这个。
+    // ------------------------------------------------------------------
+    void SetClassConstructor(ClassConstructorType InCtor) { ClassConstructor = InCtor; }
+    ClassConstructorType GetClassConstructor() const { return ClassConstructor; }
+
 private:
     std::string             ClassName;
     UClass*                 SuperClass;   // nullptr 表示顶层（UObject 自己）
     std::vector<FProperty*> Properties;   // Step 4 新增；UClass 拥有这些指针
+
+    // Step 5 新增：CDO + ClassConstructor
+    UObject*                ClassDefaultObject = nullptr;   // 懒构造，第一次 GetDefaultObject 时填
+    ClassConstructorType    ClassConstructor   = nullptr;   // 由用户类的 StaticClass() 注入
 };
+
+// ============================================================================
+//  Step 5: 用户侧便利模板 —— 一行注册 ClassConstructor
+// ----------------------------------------------------------------------------
+//  用法：
+//      static UClass Instance("MyChar", AActor::StaticClass(),
+//                             &MakeDefaultClassConstructor<AMyCharacter>);
+//
+//  替代以前每个类都要手写：
+//      static UObject* MyCharCtor(UClass* C, const std::string& N, EObjectFlags F) {
+//          return new AMyCharacter(N, C, F);
+//      }
+//
+//  对应 UE 真版的 InternalConstructor<TClass> —— ObjectMacros.h 里有同名模板，
+//  UE 自动生成的反射代码每个类都用它。
+// ============================================================================
+template <typename T>
+UObject* MakeDefaultClassConstructor(UClass* InClass,
+                                     const std::string& InName,
+                                     EObjectFlags InFlags)
+{
+    // CDO 路径：调 T 的 (Name, Class, Flags) 构造函数
+    return new T(InName, InClass, InFlags);
+}

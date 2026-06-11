@@ -84,16 +84,24 @@
 // ----------------------------------------------------------------------------
 UClass* UObject::StaticClass()
 {
-    static UClass Instance("Object", /*SuperClass=*/nullptr);
+    // Step 5：第三个参数注册 ClassConstructor，让 UObject 自己也能造 CDO。
+    // 这是为了让 main.cpp Phase 2 的"父类 CDO 先递归就位"演示完整可见
+    // —— 不然 AActor::CreateDefaultObject 会发现 UObject 这层没注册 ClassConstructor
+    // 跳过，最终只见 Actor 和 MyCharacter 的 CDO，看不到祖先链顶层。
+    static UClass Instance("Object",
+                           /*SuperClass=*/nullptr,
+                           &MakeDefaultClassConstructor<UObject>);
     return &Instance;
 }
 
 // ----------------------------------------------------------------------------
-// 构造
+// 构造（普通对象路径）
 //   InternalIndex 现在来自 GUObjectArray，不再是简单计数器
+//   ObjectFlags 默认 RF_NoFlags —— Step 5 起 NewObject 走这条 ctor
 // ----------------------------------------------------------------------------
 UObject::UObject(const std::string& InName, UClass* InClass)
     : InternalIndex(-1)   // 先占位，下面登记后写入
+    , ObjectFlags(RF_NoFlags)
     , ClassPrivate(InClass ? InClass : StaticClass())
     , NamePrivate(InName)
 {
@@ -101,6 +109,30 @@ UObject::UObject(const std::string& InName, UClass* InClass)
     InternalIndex = GUObjectArray.AllocateUObjectIndex(this);
 
     std::cout << "[UObject] +Construct  #" << InternalIndex
+              << "  Name=" << NamePrivate
+              << "  Class=" << ClassPrivate->GetClassName()
+              << std::endl;
+}
+
+// ----------------------------------------------------------------------------
+// 构造（CDO 路径，Step 5 新增）
+//   - 由 UClass::CreateDefaultObject 调用，传入 RF_ClassDefaultObject
+//   - 名字约定 "Default__ClassName"（UE 真版用 DEFAULT_OBJECT_PREFIX
+//     宏拼接：ObjectMacros.h:715 #define DEFAULT_OBJECT_PREFIX TEXT("Default__")）
+//   - 行为和默认 ctor 几乎一样，只是日志多了 [CDO] 标记，让创建顺序在 out.txt 里
+//     一眼可见
+// ----------------------------------------------------------------------------
+UObject::UObject(const std::string& InName, UClass* InClass, EObjectFlags InFlags)
+    : InternalIndex(-1)
+    , ObjectFlags(InFlags)
+    , ClassPrivate(InClass ? InClass : StaticClass())
+    , NamePrivate(InName)
+{
+    InternalIndex = GUObjectArray.AllocateUObjectIndex(this);
+
+    const bool bIsCDO = HasAnyFlags(RF_ClassDefaultObject);
+    std::cout << "[UObject] +Construct  #" << InternalIndex
+              << (bIsCDO ? "  [CDO]" : "")
               << "  Name=" << NamePrivate
               << "  Class=" << ClassPrivate->GetClassName()
               << std::endl;
@@ -130,6 +162,27 @@ bool UObject::IsA(const UClass* SomeClass) const
 }
 
 // ----------------------------------------------------------------------------
+// PostInitProperties —— Step 5 新增
+//
+//   基类版只打日志，让"它在何时被调用"在 out.txt 里看得清清楚楚。
+//   真实工程里这里通常是空（派生类按需 override）。
+//
+//   时序提醒（再贴一次，防止读到这看忘）：
+//     NewObject:   构造 → 拷 CDO 默认值 → PostInitProperties → 返还指针
+//     CreateCDO :  构造 → （CDO 自己没有"上一层 CDO 模板"可拷，跳过）→ PostInitProperties
+//
+//   对应 UE：Object.h:225 声明；Obj.cpp 中 UObject::PostInitProperties() 实现做
+//          一些 CheckDefaultSubobjects 之类的 Editor-only 检查。
+// ----------------------------------------------------------------------------
+void UObject::PostInitProperties()
+{
+    std::cout << "[UObject]  PostInit    #" << InternalIndex
+              << (HasAnyFlags(RF_ClassDefaultObject) ? "  [CDO]" : "")
+              << "  Name=" << NamePrivate
+              << std::endl;
+}
+
+// ----------------------------------------------------------------------------
 // DumpObject —— Step 4 起改为【反射驱动】
 //
 //   对比 Step 1–3 的版本：
@@ -153,6 +206,7 @@ bool UObject::IsA(const UClass* SomeClass) const
 void UObject::DumpObject() const
 {
     std::cout << "[#" << InternalIndex << "] "
+              << (HasAnyFlags(RF_ClassDefaultObject) ? "[CDO] " : "")
               << (ClassPrivate ? ClassPrivate->GetClassName() : std::string("<null>"))
               << " '" << NamePrivate << "'"
               << std::endl;

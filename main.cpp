@@ -1,23 +1,36 @@
 // ============================================================================
-//  MiniUObject - Step 4: FProperty 属性反射 演示
+//  MiniUObject - Step 5: ClassDefaultObject (CDO) 演示
 // ----------------------------------------------------------------------------
-//  这一步要观察的现象：
+//  这一步要观察的现象（一一对应 main 里的 Phase）：
 //
-//      1) 用户类（AMyCharacter）在 StaticClass() 里通过 AddProperty 把
-//         自己的字段【显式注册】到 UClass —— 反射元数据从此存在
+//      Phase 1: AMyCharacter::StaticClass() 第一次被取的同时，把 ClassConstructor
+//               注册到 UClass —— 这给后面"造 CDO"的能力埋好。
 //
-//      2) UObject::DumpObject 不知道 AMyCharacter 这个类型，但能把它的
-//         全部字段（Health / Speed / DisplayName / Target）打印出来
-//         —— 这就是"反射驱动行为"的最简形态
+//      Phase 2: 显式触发 CDO 构造
+//               GetDefaultObject() 第一次调用：
+//                  - 父类 CDO（AActor → UObject）先递归构造
+//                  - 自己的 CDO 用 ClassConstructor 造，名字 "Default__MyCharacter"
+//                  - 继承字段的默认值由 C++ ctor 链自然给出（父 ctor 先跑、子 ctor 可覆盖）
+//                  - 末尾调 PostInitProperties
+//                看 CDO 自带 [CDO] 前缀，且字段是 C++ ctor 写的硬编码默认值
 //
-//      3) FindProperty("Health") 能按名字找到字段，沿继承链向上查 ——
-//         这是后续序列化、网络复制按字段名查找的基础
+//      Phase 3: NewObject 一个普通实例
+//                  (a) C++ ctor 跑完     —— 字段是 C++ 写的硬编码值
+//                  (b) 沿继承链遍历 FProperty: CopyCompleteValue(NewObj, CDO)
+//                  (c) PostInitProperties
+//                因为 CDO 上还没改过，新对象字段值 == C++ 硬编码默认值
+//                看不出 (a) 和 (b) 的差别 —— 这是预期，因为他们是【一致的】
 //
-//      4) FObjectProperty 演示对象引用：把一个对象的 Target 指向另一个，
-//         反射打印就能看见引用链 —— Step 6 GC 就靠这个发现可达对象
+//      Phase 4: ★ 改 CDO 上的默认值 ★（演示 CDO 真正的存在意义）
+//                  通过 CDO 把 Health 从 100 改成 999
+//                  之后再 NewObject —— 新实例的 Health 自动是 999
+//                  这就是蓝图编辑器调字段背后的机制
 //
-//  对比 Step 1–3：现在 UClass 不仅"知道自己叫什么、父类是谁"，还知道
-//  "我有哪些字段、每个字段的类型和位置"，反射系统从骨架升级到能驱动行为。
+//      Phase 5: 演示 父类 CDO 的字段值能传给子类 CDO
+//                  改 AActor 的 CDO 上的某个字段（如果 AActor 有字段的话），
+//                  本 Step 我们简化只演示 AMyCharacter 自己的字段
+//
+//      Phase 6: 全表 Dump：能看到 GUObjectArray 里多了几个 CDO 槽位
 // ============================================================================
 
 #include "UObject.h"
@@ -39,31 +52,40 @@
 #endif
 
 // ============================================================================
-//  手工定义派生类（同 Step 2/3，反射宏要等 Step 8 才上）
+//  手工定义派生类（同 Step 2/3/4，反射宏要等 Step 8 才上）
+//
+//  Step 5 起，每个派生类要支持两条构造路径：
+//      普通构造：T(Name)                          ← NewObject 走这条
+//      CDO 构造：T(Name, Class, Flags)            ← CreateDefaultObject 走这条
+//  StaticClass() 要把 MakeDefaultClassConstructor<T> 作为第三个参数登记。
 // ============================================================================
 class AActor : public UObject
 {
 public:
     static UClass* StaticClass()
     {
-        static UClass Instance("Actor", UObject::StaticClass());
+        static UClass Instance("Actor",
+                               UObject::StaticClass(),
+                               &MakeDefaultClassConstructor<AActor>);
         return &Instance;
     }
     AActor(const std::string& InName = "Actor")
         : UObject(InName, StaticClass())
     {}
+    // CDO 路径
+    AActor(const std::string& InName, UClass* InClass, EObjectFlags InFlags)
+        : UObject(InName, InClass, InFlags)
+    {}
 };
 
 // ============================================================================
-//  AMyCharacter —— Step 4 主角，演示带 4 种字段的反射注册
+//  AMyCharacter —— Step 5 主角
 //
-//  关键：StaticClass() 第一次被调用时，magic static 构造完 UClass 之后，
-//  紧跟一个 "static bool bInited = []{...}();" lambda —— 这一行也是 magic
-//  static，全程序只跑一次，专门把字段元数据注册到 UClass 上。
-//
-//  这就是 UE 真实 Z_Construct_UClass_AMyCharacter() 的极简等价物：
-//      - 第一次调 StaticClass() → 构造 UClass + 注册所有 FProperty
-//      - 后续调 StaticClass()   → bInited 已是 true，整个 lambda 被跳过
+//  关键变化（相对 Step 4）：
+//    + 加了 (Name, Class, Flags) 的 CDO 构造重载
+//    + StaticClass 把 MakeDefaultClassConstructor<AMyCharacter> 作为第 3 个参数
+//      登记给 UClass —— 这一行让 UClass 在 CreateDefaultObject 里能造出 CDO
+//    + 字段反射注册的位置不变：StaticClass 的 lambda 里只跑一次
 // ============================================================================
 class AMyCharacter : public AActor
 {
@@ -76,10 +98,14 @@ public:
 
     static UClass* StaticClass()
     {
-        static UClass Instance("MyCharacter", AActor::StaticClass());
+        // 注意第三个参数：MakeDefaultClassConstructor<AMyCharacter>
+        // 这是 UE 真版 InternalConstructor<TClass> 的极简等价物——
+        // 它在 CreateDefaultObject 里被调一次，造出 "Default__MyCharacter"。
+        static UClass Instance("MyCharacter",
+                               AActor::StaticClass(),
+                               &MakeDefaultClassConstructor<AMyCharacter>);
 
         // 字段注册 —— 也是函数内 static，所以只跑一次
-        // lambda 里的 [&] 是为了能引用上面的 Instance
         static bool bInited = [&]() -> bool
         {
             Instance.AddProperty(new FIntProperty   ("Health",
@@ -92,110 +118,138 @@ public:
                 offsetof(AMyCharacter, Target)));
             return true;
         }();
-        (void)bInited;   // 防止 -Wunused-variable
+        (void)bInited;
 
         return &Instance;
     }
 
+    // 普通构造（NewObject 走这条）
     AMyCharacter(const std::string& InName = "MyChar")
         : AActor(InName)
     {
-        // ⚠️ ClassPrivate 在 AActor 构造时已被钉死成 AActor 的 UClass
-        //    —— 这是 README "已知差异 #2"，会在后续 Step 修复。
-        //    Step 4 演示反射时手动纠正一下，让 GetClass() 能正确返回
-        //    AMyCharacter::StaticClass()，否则 DumpObject 不会走到 MyChar
-        //    自己的字段那一层。
+        // 老问题（README 已知差异 #2）：基类构造时 ClassPrivate 钉死成 AActor，
+        // 这里手动纠正成 AMyCharacter。
         ClassPrivate = StaticClass();
+    }
+
+    // CDO 构造（CreateDefaultObject 走这条）
+    AMyCharacter(const std::string& InName, UClass* InClass, EObjectFlags InFlags)
+        : AActor(InName, InClass, InFlags)
+    {
+        // 这里 InClass 已经是 AMyCharacter::StaticClass()，但因为我们走的是
+        // AActor 的 (Name, Class, Flags) 重载，AActor 把它写到 ClassPrivate
+        // 已经写对了——不需要再纠正。这一行可以省，但保留一致写法更稳。
+        ClassPrivate = InClass ? InClass : StaticClass();
     }
 };
 
 // ============================================================================
 int main()
 {
-    std::cout << "===== Step 4: FProperty (reflection-driven dump) =====\n\n";
+    std::cout << "===== Step 5: ClassDefaultObject (CDO) =====\n\n";
 
     // ------------------------------------------------------------------
-    // Phase 1: 触发 UClass + FProperty 注册
-    //   预期日志：
-    //     [UClass]  +Register  Class=Object Super=<none>
-    //     [UClass]  +Register  Class=Actor  Super=Object
-    //     [UClass]  +Register  Class=MyCharacter Super=Actor
-    //     [UClass]  +Prop      MyCharacter::Health      : int     @offset=...
-    //     [UClass]  +Prop      MyCharacter::Speed       : float   @offset=...
-    //     [UClass]  +Prop      MyCharacter::DisplayName : string  @offset=...
-    //     [UClass]  +Prop      MyCharacter::Target      : Object* @offset=...
+    // Phase 1: 触发 UClass 注册（含 ClassConstructor）+ FProperty 注册
+    //   预期日志比 Step 4 多了 "[has ctor]" 标记
+    //   还没造 CDO —— GetDefaultObject 还没被调
     // ------------------------------------------------------------------
-    std::cout << "-- Phase 1: trigger UClass + FProperty registration --\n";
+    std::cout << "-- Phase 1: register UClass + ClassConstructor + FProperty --\n";
     UClass* MyClass = AMyCharacter::StaticClass();
-
+    MyClass->DumpInheritance();
     std::cout << "MyCharacter has " << MyClass->GetProperties().size()
               << " own-declared properties.\n";
-    MyClass->DumpInheritance();
 
     // ------------------------------------------------------------------
-    // Phase 2: 创建 2 个 AMyCharacter，赋不同字段值
+    // Phase 2: 显式触发 CDO 构造（GetDefaultObject 是懒构造入口）
+    //   预期日志（按时序）：
+    //     [UClass]   CreateCDO  Class=Object   -> 'Default__Object'
+    //     [UObject] +Construct  #N  [CDO]  Name=Default__Object Class=Object
+    //     [UObject]  PostInit    #N  [CDO]
+    //     [UClass]   CreateCDO  Class=Actor    -> 'Default__Actor'
+    //     [UObject] +Construct  #N+1 [CDO]
+    //     [UObject]  PostInit
+    //     [UClass]   CreateCDO  Class=MyCharacter -> 'Default__MyCharacter'
+    //     [UObject] +Construct  #N+2 [CDO]
+    //     [UObject]  PostInit
+    //   父类 CDO 先就位 → 子类 CDO 才造，这是关键的递归结构
     // ------------------------------------------------------------------
-    std::cout << "\n-- Phase 2: create characters and assign fields --\n";
+    std::cout << "\n-- Phase 2: trigger CDO creation (lazy) --\n";
+    UObject* CDOAsObj  = MyClass->GetDefaultObject();
+    AMyCharacter* CDO  = static_cast<AMyCharacter*>(CDOAsObj);
 
-    AMyCharacter* Hero = NewObject<AMyCharacter>("Hero");
-    Hero->Health      = 250;
-    Hero->Speed       = 7.25f;
-    Hero->DisplayName = "Conan";
+    std::cout << "\n[main] CDO pointer = " << CDO
+              << "  Name='" << CDO->GetName()
+              << "'  Flags=0x" << std::hex << (uint32_t)CDO->GetFlags()
+              << std::dec << "  IsDefault?="
+              << (CDO->HasAnyFlags(RF_ClassDefaultObject) ? "yes" : "no")
+              << "\n";
+    CDO->DumpObject();
 
-    AMyCharacter* Sidekick = NewObject<AMyCharacter>("Sidekick");
-    Sidekick->Health      = 80;
-    Sidekick->Speed       = 4.0f;
-    Sidekick->DisplayName = "Subotai";
-
-    // ------------------------------------------------------------------
-    // Phase 3: 反射驱动的 DumpObject
-    //   关键看点：DumpObject 这段代码在 UObject.cpp 里，对 AMyCharacter
-    //            一无所知，但能把它的 4 个字段都打印出来。
-    // ------------------------------------------------------------------
-    std::cout << "\n-- Phase 3: reflection-driven DumpObject --\n";
-    Hero->DumpObject();
-    Sidekick->DumpObject();
-
-    // ------------------------------------------------------------------
-    // Phase 4: 按名字反查字段值
-    //   - FindProperty 会沿继承链向上找；MyCharacter 上的 Health 能找到
-    //   - 父类 AActor / UObject 没声明字段，找一个不存在的会返回 nullptr
-    // ------------------------------------------------------------------
-    std::cout << "\n-- Phase 4: FindProperty + GetValueAsString --\n";
-    if (FProperty* HP = MyClass->FindProperty("Health"))
-    {
-        std::cout << "Hero.Health (via reflection) = "
-                  << HP->GetValueAsString(Hero) << "\n";
-        std::cout << "Sidekick.Health (via reflection) = "
-                  << HP->GetValueAsString(Sidekick) << "\n";
-    }
-    if (FProperty* Missing = MyClass->FindProperty("NoSuchField"))
-    {
-        std::cout << "(unexpected) found NoSuchField -> "
-                  << Missing->GetPropertyTypeName() << "\n";
-    }
-    else
-    {
-        std::cout << "FindProperty(\"NoSuchField\") = nullptr (expected)\n";
-    }
+    // 再调一次 GetDefaultObject —— 应当复用同一指针（懒构造的"幂等"性质）
+    UObject* CDOAgain = MyClass->GetDefaultObject();
+    std::cout << "GetDefaultObject() called again -> "
+              << (CDOAgain == CDO ? "same pointer (idempotent ✓)"
+                                  : "DIFFERENT! BUG")
+              << "\n";
 
     // ------------------------------------------------------------------
-    // Phase 5: 让 Hero 的 Target 指向 Sidekick，再 Dump 看引用
-    //   这是 Step 6 GC 的预演 —— GC 就是靠遍历 FObjectProperty 找出
-    //   "我引用了谁"，从 Root 出发标记可达。
+    // Phase 3: NewObject 时从 CDO 拷默认值（CDO 没改过 → 值与硬编码一致）
+    //   关键点：仔细看日志里 [NewObject] copy CDO defaults 这一行
+    //   —— 它说明字段确实是从 CDO 拷过来的，不是 C++ ctor 直接给的
     // ------------------------------------------------------------------
-    std::cout << "\n-- Phase 5: object reference via FObjectProperty --\n";
-    Hero->Target = Sidekick;
-    Hero->DumpObject();
+    std::cout << "\n-- Phase 3: NewObject reads CDO (CDO yet unchanged) --\n";
+    AMyCharacter* Hero1 = NewObject<AMyCharacter>("Hero1");
+    Hero1->DumpObject();   // Health=100  Speed=5.5  DisplayName=<unnamed>  Target=nullptr
 
     // ------------------------------------------------------------------
-    // Phase 6: 清理
+    // Phase 4: ★★★ 改 CDO，再 NewObject ★★★
+    //   现象：CDO 上的字段被改成 999；之后 NewObject 出来的实例自动带 999
+    //   这就是 UE 蓝图编辑器调字段背后的"默认值传播"机制
     // ------------------------------------------------------------------
-    std::cout << "\n-- Phase 6: cleanup --\n";
-    DeleteObject(Hero);
-    DeleteObject(Sidekick);
+    std::cout << "\n-- Phase 4: mutate CDO -> later NewObject inherits new defaults --\n";
+    std::cout << "[main] before mutation, CDO.Health = " << CDO->Health << "\n";
+    CDO->Health      = 999;
+    CDO->Speed       = 13.37f;
+    CDO->DisplayName = "From CDO";
+    std::cout << "[main] after  mutation, CDO.Health = " << CDO->Health << "\n";
 
-    std::cout << "\n----- GUObjectArray after cleanup -----\n";
+    AMyCharacter* Hero2 = NewObject<AMyCharacter>("Hero2");
+    Hero2->DumpObject();   // 预期：Health=999 Speed=13.37 DisplayName="From CDO" Target=nullptr
+
+    // ------------------------------------------------------------------
+    // Phase 5: 把已构造的实例和 CDO 比对
+    //   - Hero1 出生时 CDO 还是默认值 → Hero1 还停在 100
+    //   - Hero2 出生时 CDO 已经被改   → Hero2 拿到 999
+    //   - 修改 CDO【不会】回溯影响已构造的对象（这点和 UE 真版一致：
+    //     运行期改 CDO 只影响"以后"的 NewObject，不会动现存对象）
+    // ------------------------------------------------------------------
+    std::cout << "\n-- Phase 5: existing instances are NOT retroactively updated --\n";
+    std::cout << "Hero1 (created BEFORE CDO mutation):\n";
+    Hero1->DumpObject();
+    std::cout << "Hero2 (created AFTER  CDO mutation):\n";
+    Hero2->DumpObject();
+
+    // ------------------------------------------------------------------
+    // Phase 6: 引用关系（沿用 Step 4 的 FObjectProperty 演示）+ 全表 Dump
+    //   关键看点：GUObjectArray 中能看到三个 CDO（Default__Object/Actor/MyCharacter）
+    //   带 RF_ClassDefaultObject 标志，与普通对象一起统一管理
+    // ------------------------------------------------------------------
+    std::cout << "\n-- Phase 6: object references + GUObjectArray dump --\n";
+    Hero2->Target = Hero1;
+    Hero2->DumpObject();
+
+    std::cout << "\n[main] full GUObjectArray (注意 #0..#2 是 CDO):\n";
+    GUObjectArray.DumpAllObjects();
+
+    // ------------------------------------------------------------------
+    // Phase 7: 清理 —— 注意只 delete 普通对象。CDO 由 UClass 析构时统一回收。
+    // ------------------------------------------------------------------
+    std::cout << "\n-- Phase 7: cleanup --\n";
+    DeleteObject(Hero1);
+    DeleteObject(Hero2);
+    std::cout << "(CDO will be cleaned up by ~UClass at process exit.)\n";
+
+    std::cout << "\n----- GUObjectArray after cleanup (CDOs still alive) -----\n";
     GUObjectArray.DumpAllObjects();
 
     std::cout << "\n===== End =====\n";

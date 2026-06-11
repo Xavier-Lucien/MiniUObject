@@ -118,6 +118,24 @@ public:
     // ------------------------------------------------------------------
     virtual std::string GetValueAsString(const UObject* Container) const = 0;
 
+    // ------------------------------------------------------------------
+    // 反射核心能力 #2（Step 5 新增）：把字段值【按字段类型】从一个 container 拷到另一个
+    //
+    //   Step 5 NewObject 用它把 CDO 的字段值拷到新实例（"默认值传播"）。
+    //   实现策略：每个派生 FProperty 子类自己最懂"我这种类型怎么拷"——
+    //     - 简单类型（int / float）：直接赋值
+    //     - 字符串：std::string operator= 自动深拷
+    //     - 对象指针：浅拷贝指针（CDO 引用谁，新实例就引用谁；和 UE 默认行为一致）
+    //
+    //   对应 UE 源码：
+    //     UnrealType.h: FProperty::CopyCompleteValue / CopyCompleteValue_InContainer
+    //     UnrealType.h: 真版区分 CopySingleValue / CopyCompleteValue（处理定长数组），
+    //                   POD 走 FMemory::Memcpy；非 POD 走 CopyValuesInternal 虚函数
+    //   我们不区分 Single / Complete（没有 ArrayDim），也不走"按 flag 选 memcpy"
+    //   的快路径——直接每子类一个虚函数实现就够干净。
+    // ------------------------------------------------------------------
+    virtual void CopyCompleteValue(UObject* Dest, const UObject* Src) const = 0;
+
 protected:
     std::string Name;
     size_t      Offset;
@@ -138,6 +156,7 @@ public:
     using FProperty::FProperty;
     const char* GetPropertyTypeName() const override { return "int"; }
     std::string GetValueAsString(const UObject* Container) const override;
+    void        CopyCompleteValue (UObject* Dest, const UObject* Src) const override;
 };
 
 class FFloatProperty : public FProperty
@@ -146,6 +165,7 @@ public:
     using FProperty::FProperty;
     const char* GetPropertyTypeName() const override { return "float"; }
     std::string GetValueAsString(const UObject* Container) const override;
+    void        CopyCompleteValue (UObject* Dest, const UObject* Src) const override;
 };
 
 class FStrProperty : public FProperty
@@ -154,6 +174,7 @@ public:
     using FProperty::FProperty;
     const char* GetPropertyTypeName() const override { return "string"; }
     std::string GetValueAsString(const UObject* Container) const override;
+    void        CopyCompleteValue (UObject* Dest, const UObject* Src) const override;
 };
 
 class FObjectProperty : public FProperty
@@ -162,4 +183,5 @@ public:
     using FProperty::FProperty;
     const char* GetPropertyTypeName() const override { return "Object*"; }
     std::string GetValueAsString(const UObject* Container) const override;
+    void        CopyCompleteValue (UObject* Dest, const UObject* Src) const override;
 };

@@ -1,19 +1,55 @@
 #pragma once
 
 // ============================================================================
-//  MiniUObject - Step 3: UObject（接入 GUObjectArray）
+//  MiniUObject - Step 5: UObject（接入 ObjectFlags + PostInitProperties + CDO）
 // ----------------------------------------------------------------------------
-//  Step 3 的改动：
-//    + InternalIndex 改由 GUObjectArray 分配（构造时登记，析构时注销）
-//    - 删除手写的 AllocateInternalIndex（被 GUObjectArray 取代）
+//  Step 3 把 InternalIndex 接入 GUObjectArray；Step 4 让 FProperty 能驱动 Dump；
+//  Step 5 加上 UObject 自己关于 CDO 的两块基础设施：
 //
-//  对应 UE 源码：Engine/Source/Runtime/CoreUObject/Public/UObject/Object.h
+//    + ObjectFlags    —— 给每个 UObject 一组 bitset 标签。Step 5 只用一个：
+//                        RF_ClassDefaultObject（标识"我是某个类的 CDO"）。
+//                        Step 6 GC 还会再加 RF_RootSet / RF_PendingKill 等。
+//    + PostInitProperties() —— 虚函数钩子。当 NewObject 把 CDO 默认值拷完，
+//                              在交给调用方前调一次，给"运行期补初始化"留口子
+//                              （比如 RNG、当前时间、句柄打开等不该写在 CDO 上的东西）。
+//    + HasAnyFlags / SetFlags / ClearFlags  —— 标志位操作小三件，UE 完全同名。
+//    + 受保护的 ctor 重载（FObjectInitializer 的极简等价）—— 留给 UClass 用，
+//      让"创建 CDO"路径能直接传 RF_ClassDefaultObject 进来，普通 NewObject 路径
+//      仍走老 ctor（Flags 默认 RF_NoFlags）。
+//
+//  对应 UE 源码：
+//    Public/UObject/Object.h      —— PostInitProperties / PostReinitProperties 声明
+//    Public/UObject/ObjectMacros.h:552  —— RF_ClassDefaultObject = 0x10
+//    Private/UObject/UObjectGlobals.cpp:4378  —— FObjectInitializer 末尾调 PostInitProperties()
 // ============================================================================
 
 #include <string>
 #include <cstdint>
 
 class UClass;
+
+// ============================================================================
+//  EObjectFlags —— UObject 实例上的位标记
+// ----------------------------------------------------------------------------
+//  对应 UE：Public/UObject/ObjectMacros.h（enum EObjectFlags）。
+//
+//  UE 真版有 30+ 个 flag（RF_Public / RF_Standalone / RF_Transient /
+//  RF_ArchetypeObject / RF_RootSet / RF_NeedLoad / ...），每一位对应一个语义。
+//  Step 5 只引入【1 个】flag —— RF_ClassDefaultObject —— 因为：
+//      ① 这是 CDO 与普通对象在运行期【唯一】的身份差异
+//      ② 引入位运算工具一次到位，后续 Step 6/7 直接复用
+//
+//  位号选 0x10 跟 UE 真版一致（虽然我们暂时只有这一个，后续按 UE 顺序排）。
+// ============================================================================
+enum EObjectFlags : uint32_t
+{
+    RF_NoFlags             = 0x00000000,
+    RF_ClassDefaultObject  = 0x00000010,   // ★ 这一位是 Step 5 主角
+    // 后续 Step 会按 UE 真值继续填：
+    //   RF_ArchetypeObject  = 0x00000020,
+    //   RF_Transient        = 0x00000040,
+    //   RF_RootSet          = ...    （Step 6 GC）
+};
 
 // ============================================================================
 //  反射四件套全景图 —— 看代码前先把这四个名字的边界画清楚
@@ -39,15 +75,6 @@ class UClass;
 //
 //  详细机制见 UObject.cpp::StaticClass() 和 main.cpp 中的 ASCII 内存图。
 // ============================================================================
-//
-//  MiniUObject - Step 3: UObject（接入 GUObjectArray）
-// ----------------------------------------------------------------------------
-//  Step 3 的改动：
-//    + InternalIndex 改由 GUObjectArray 分配（构造时登记，析构时注销）
-//    - 删除手写的 AllocateInternalIndex（被 GUObjectArray 取代）
-//
-//  对应 UE 源码：Engine/Source/Runtime/CoreUObject/Public/UObject/Object.h
-// ============================================================================
 
 class UObject
 {
@@ -62,7 +89,17 @@ public:
     // ------------------------------------------------------------------
     static UClass* StaticClass();
 
+    // 默认构造路径：普通对象创建时走这条
     UObject(const std::string& InName = "None", UClass* InClass = nullptr);
+
+    // ------------------------------------------------------------------
+    // CDO 构造路径（Step 5 新增）
+    //   语义：UClass::CreateDefaultObject 调用时使用，把 RF_ClassDefaultObject
+    //         直接写进 ObjectFlags，名字写成 "Default__ClassName"。
+    //   为什么不让默认构造接受 Flags？—— UE 真版用 FObjectInitializer 走这件事，
+    //   我们极简版只用一个独立 ctor 重载就够了，避免污染普通 NewObject 路径。
+    // ------------------------------------------------------------------
+    UObject(const std::string& InName, UClass* InClass, EObjectFlags InFlags);
 
     virtual ~UObject();
 
@@ -74,6 +111,50 @@ public:
     int32_t            GetUniqueID() const { return InternalIndex; }
 
     bool IsA(const UClass* SomeClass) const;
+
+    // ------------------------------------------------------------------
+    // ObjectFlags 操作（Step 5 新增）
+    //   全套语义和 UE 真版一致：
+    //     - HasAnyFlags(F)  ：(ObjectFlags & F) != 0  —— 任一位命中即真
+    //     - HasAllFlags(F)  ：(ObjectFlags & F) == F  —— 全部位命中才真
+    //     - SetFlags / ClearFlags ：按位置 1 / 清 0
+    //   Step 5 主要消费者：
+    //     UClass::CreateDefaultObject  → 创建后立刻 SetFlags(RF_ClassDefaultObject)
+    //     NewObject                    → if (!CDO->HasAnyFlags(RF_ClassDefaultObject)) ...
+    //     DumpObject                   → 输出时打 [CDO] 前缀
+    // ------------------------------------------------------------------
+    EObjectFlags GetFlags()              const { return ObjectFlags; }
+    bool HasAnyFlags(EObjectFlags F)     const { return (ObjectFlags & F) != 0; }
+    bool HasAllFlags(EObjectFlags F)     const { return (ObjectFlags & F) == F; }
+    void SetFlags  (EObjectFlags F)
+    {
+        ObjectFlags = (EObjectFlags)((uint32_t)ObjectFlags | (uint32_t)F);
+    }
+    void ClearFlags(EObjectFlags F)
+    {
+        ObjectFlags = (EObjectFlags)((uint32_t)ObjectFlags & ~(uint32_t)F);
+    }
+
+    // ------------------------------------------------------------------
+    // PostInitProperties —— 默认值拷贝完成之后的运行期初始化钩子（Step 5 新增）
+    //
+    //   时序（NewObject 视角）：
+    //     1) new T(name)                        ← C++ 构造函数：字段拿到【硬编码初始值】
+    //     2) [Step 5 新增] 沿 UClass 链遍历 FProperty:
+    //        FProperty::CopyCompleteValue(this, CDO)   ← 把 CDO 的当前值覆盖到 this
+    //     3) [Step 5 新增] this->PostInitProperties()  ← 给"不该写在 CDO 上的东西"留口子
+    //          典型用例：随机数种子、当前时间戳、动态资源句柄
+    //     4) NewObject 把指针返还给调用方
+    //
+    //   CDO 自己也会走一次 PostInitProperties（在 CreateDefaultObject 末尾），
+    //   所以基类实现里【不要】依赖"this 是不是 CDO"——要按情况分支就用
+    //   HasAnyFlags(RF_ClassDefaultObject) 判一下。
+    //
+    //   对应 UE 源码：
+    //     Object.h:225          virtual void PostInitProperties();
+    //     UObjectGlobals.cpp:4378  Obj->PostInitProperties();   ← FObjectInitializer 末尾调
+    // ------------------------------------------------------------------
+    virtual void PostInitProperties();
 
     virtual void DumpObject() const;
 
@@ -88,6 +169,7 @@ private:
 
 protected:
     int32_t      InternalIndex;
+    EObjectFlags ObjectFlags;   // Step 5：默认 RF_NoFlags；CDO 那条 ctor 会塞 RF_ClassDefaultObject
     // ★ ClassPrivate：指向 T::StaticClass() 返回的那块全程序唯一的 UClass slot。
     //   关键性质：【指针相等 == 是同一个类】。所以 IsA / IsChildOf 全都是指针比较，
     //   不需要比较 ClassName 字符串。

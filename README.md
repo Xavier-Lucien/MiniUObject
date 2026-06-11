@@ -11,7 +11,7 @@
 | 2 ✓ | UClass 类型元数据 | 怎么用对象描述"类"？ |
 | 3 ✓ | GUObjectArray + NewObject | 怎么把所有对象集中管理？ |
 | 4 ✓ | FProperty 属性反射 | 类怎么知道"我有哪些字段"？ |
-| 5 | ClassDefaultObject (CDO) | 字段默认值从哪里来？ |
+| 5 ✓ | ClassDefaultObject (CDO) | 字段默认值从哪里来？ |
 | 6 | 简易 GC（Mark & Sweep）| 怎么不用手写 delete？ |
 | 7 | 反射驱动序列化（FArchive）| 怎么把对象存到磁盘 / 网络？ |
 | 8（可选） | UCLASS / GENERATED_BODY 宏包装 | 把样板代码用宏包起来 |
@@ -72,7 +72,7 @@ cmd /c "main.exe & pause"                  # 用 cmd 跑，渲染最稳
 | Step 1 / 2 | `Public/UObject/UObjectBase.h` `Public/UObject/Object.h` `Public/UObject/Class.h` |
 | Step 3 | `Public/UObject/UObjectArray.h` `Public/UObject/UObjectGlobals.h` |
 | Step 4 | `Public/UObject/UnrealType.h` `Public/UObject/PropertyTag.h` |
-| Step 5 | `Class.cpp::CreateDefaultObject` `Object.cpp::PostInitProperties` |
+| Step 5 | `Public/UObject/Class.h:2992` (`ClassConstructorType`) `Public/UObject/Class.h:3103` (`ClassDefaultObject`) `Public/UObject/Class.h:3509` (`GetDefaultObject`) `Private/UObject/Class.cpp:4951` (`UClass::CreateDefaultObject`) `Public/UObject/Object.h:225` (`PostInitProperties`) `Private/UObject/UObjectGlobals.cpp:4378` (FObjectInitializer 末尾调 `PostInitProperties`) `Private/UObject/UObjectGlobals.cpp:4508` (`InitProperties`，遍历 `PropertyLink` 调 `CopyCompleteValue_InContainer`) `Public/UObject/ObjectMacros.h:552` (`RF_ClassDefaultObject = 0x10`) `Public/UObject/ObjectMacros.h:715` (`#define DEFAULT_OBJECT_PREFIX TEXT("Default__")`) |
 | Step 6 | `Private/UObject/GarbageCollection.cpp` `Public/UObject/ReferenceToken.h` |
 | Step 7 | `Public/Serialization/Archive.h` `Private/UObject/Obj.cpp::Serialize` |
 | Step 8 | `Public/UObject/ObjectMacros.h`（`UCLASS` `GENERATED_BODY` 宏）|
@@ -86,4 +86,7 @@ cmd /c "main.exe & pause"                  # 用 cmd 跑，渲染最稳
 | 没有 `FName` 字符串池 | 用 `std::string` 顶替，原理一致（字符串池里的索引），不影响理解反射 | 后续可选 |
 | 没有 `TObjectPtr` 弱引用 | 直接用裸指针，GC 阶段会引入引用追踪 | Step 6 |
 | `FProperty` 没有 `FField` 中间层、不挂在 `UStruct` 上 | UE 真实结构是 `FField -> FProperty`，属性挂在 `UStruct` 上（UClass 继承 UStruct）。简化掉中间层不影响理解反射的核心机制（按 offset 解读字节）。 | 不打算修复——这是为学习而做的合理简化 |
+| 没有 `FObjectInitializer` | UE 真版用 `FObjectInitializer` 把 (Class, Outer, Name, Flags, Template) 包成对象传进 ClassConstructor，析构时还会触发 `PostConstructInit`（含 `InitProperties` + `PostInitProperties`）。我们 Step 5 把它简化成"普通函数指针 + NewObject 显式调用 CopyDefaultsFromCDO + PostInitProperties"，行为同构，省掉一个中间对象。 | 不打算修复——核心机制（CDO 拷贝 + PostInit）原理一致 |
+| 没有 `RF_ArchetypeObject` / `Archetype` / `SubobjectOverrides` | UE 真版除了 CDO 还有 Archetype（更通用的"模板对象"，蓝图实例化用）和 SubobjectOverrides（蓝图改子组件默认值）。这些都建立在 CDO 基础设施上。 | 超出 MiniUObject 范围 |
+| CDO 不参与"实例化子对象"（CPF_InstancedReference）| UE 真版 CDO 上的 UObject* 字段如果带 `CPF_InstancedReference` 标记，CopyCompleteValue 会自动深拷一份子对象（每个 Actor 都有自己的 Component）。我们 Step 5 只做指针浅拷贝（CDO 引用谁，新实例就引用谁）。 | 超出 MiniUObject 范围 |
 | 没有 `UCLASS / GENERATED_BODY` 宏 | 故意不引入，先看清裸机制 | Step 8（可选）|
