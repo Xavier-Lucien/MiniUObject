@@ -61,13 +61,13 @@
 //        覆盖冲掉，且在纯 C++ ctor 模型下纯属多余（详见 UClass.cpp 第 4 步注释）。
 // ============================================================================
 
+#include "UObject.h"   // Step 6 进阶：UClass 现在继承自 UObject，必须看到完整定义
+
 #include <string>
 #include <vector>
 #include <cstdint>
 
 class FProperty;   // Step 4：前置声明，避免循环 include
-class UObject;     // Step 5：CDO / ClassConstructor 都要 UObject*
-enum  EObjectFlags : uint32_t;
 
 // ============================================================================
 //  UClass —— "类的描述对象"（类型即数据）
@@ -100,9 +100,62 @@ enum  EObjectFlags : uint32_t;
 //    去看 UObject.cpp::StaticClass() 的注释（讲 magic static slot 机制）
 //    和 main.cpp 中的 ASCII 内存图（直观看到 slot_O / slot_A / slot_P 三块独立内存）。
 // ============================================================================
-class UClass
+// ============================================================================
+//  ✦ UClass : UObject —— Step 6 进阶
+// ----------------------------------------------------------------------------
+//  UE 真版结构：UClass : UStruct : UField : UObject
+//  我们简化为：  UClass : UObject（跳过 UStruct / UField 两层中间）
+//
+//  让 UClass 成为 UObject 的关键收益：
+//    1) UClass 实例统一进入 GUObjectArray，有 InternalIndex；DumpAllObjects
+//       能看到反射元数据本身也是被管理的对象
+//    2) GetClass() 在任何对象上都有意义 —— 包括 UClass 自己
+//         AMyCharacter::StaticClass()->GetClass() == UClass::StaticClass()
+//         UClass::StaticClass()->GetClass()       == UClass::StaticClass()  (自引用！)
+//    3) 反射 / GC / 序列化 一视同仁地处理"普通对象"和"类型对象"
+//
+//  ─── bootstrap 鸡生蛋问题 ───
+//
+//  UClass : UObject 后，构造一个 UClass 要先调 UObject 基类 ctor，
+//  而 UObject ctor 通常需要 ClassPrivate。可 UClass 的 ClassPrivate 是…
+//  UClass::StaticClass()！而 UClass::StaticClass() 也是一个 UClass 实例…
+//
+//      想造 UObject 的 UClass  → 需要 UClass::StaticClass() 已就位
+//      想造 UClass 的 UClass   → 需要 UObject::StaticClass() 已就位
+//
+//  解法（与 UE 真版一致的思路）：
+//      [1] UObject ctor 不再"找不到 InClass 就 fallback 到 StaticClass()"
+//          —— 改为允许 InClass=nullptr，存什么是什么。
+//      [2] 用一个 FReflectionBootstrap 结构【一次性原子构造】两个 UClass：
+//          UObject 的 UClass 和 UClass 的 UClass。
+//      [3] 两个 UClass 都构造完毕后，统一【回填】：
+//             ObjectClass.ClassPrivate     = &ClassOfClasses
+//             ClassOfClasses.ClassPrivate  = &ClassOfClasses    ← 自引用！
+//             ClassOfClasses.SuperClass    = &ObjectClass
+//      [4] 在 bootstrap 完成前被构造的其他 UClass（如 AActor::StaticClass()
+//          先于 UClass::StaticClass() 被触发的情况）进入 PendingClassFixups
+//          列表，bootstrap 完成那一刻一并回填。
+//      [5] UClass 实例默认 SetFlags(RF_RootSet)，让 GC 永远不要 delete 它们
+//          —— 它们活在 .data 段（静态存储），delete 会 UB。
+//
+//  ↑ 这就是 UE Z_Construct_UClass_UObject / Z_Construct_UClass_UClass 的
+//    极简等价物。
+// ============================================================================
+class UClass : public UObject
 {
 public:
+    // ------------------------------------------------------------------
+    // StaticClass（Step 6 进阶）—— UClass 自己的反射元入口
+    //
+    //   返回"代表 UClass 类型的那个 UClass 实例"（class-of-classes）。
+    //   返回值的 GetClass() 是它自己——自引用！
+    //
+    //   ★ 必须显式声明：UClass 继承 UObject，会"继承"到 UObject::StaticClass()
+    //     这个 static 函数；但我们要让 UClass::StaticClass() 返回的是 UClass 的
+    //     UClass 而不是 UObject 的 UClass，所以在派生类里【同名遮蔽】掉。
+    // ------------------------------------------------------------------
+    static UClass* StaticClass();
+
     // ------------------------------------------------------------------
     // ClassConstructorType（Step 5 新增）—— "怎么造一个 T 实例"的函数指针
     //
@@ -209,6 +262,15 @@ public:
     UObject* CreateDefaultObject();
 
     // ------------------------------------------------------------------
+    // Step 6 进阶：GC 引用追踪 —— UClass 显式告诉 GC 它指向哪些 UObject
+    //   - SuperClass         （也是个 UClass 实例）
+    //   - ClassDefaultObject （CDO，自身已是 RF_ClassDefaultObject 根，
+    //                         但走一遍 collector 让引用图更完整）
+    // 对应 UE 真版：UClass::AddReferencedObjects（Class.cpp）
+    // ------------------------------------------------------------------
+    virtual void AddReferencedObjects(class FReferenceCollector& Collector) override;
+
+    // ------------------------------------------------------------------
     // SetClassConstructor —— 给已构造的 UClass 补登记 ClassConstructor
     //
     //   只在 main.cpp 演示场景里偶尔用到（如果用户类 StaticClass() 写晚了
@@ -217,6 +279,25 @@ public:
     // ------------------------------------------------------------------
     void SetClassConstructor(ClassConstructorType InCtor) { ClassConstructor = InCtor; }
     ClassConstructorType GetClassConstructor() const { return ClassConstructor; }
+
+    // ------------------------------------------------------------------
+    // Step 6 进阶：Bootstrap 通道
+    //
+    //   UObject::StaticClass() 不再用自己的 magic static —— 改为委托给
+    //   GetBootstrapObjectClass()，从而和 UClass::StaticClass() 共享同一
+    //   个 FReflectionBootstrap 结构里的两个 UClass 成员。
+    //   这是消除"UObject / UClass 谁先 StaticClass"竞争的根本手段。
+    // ------------------------------------------------------------------
+    static UClass* GetBootstrapObjectClass();
+
+    // ------------------------------------------------------------------
+    // BootstrapWire（Step 6 进阶）—— 仅供 FReflectionBootstrap 调用的接线函数
+    //
+    //   设为 UClass 的 static 成员，让它在不引入额外 friend 关系的前提下
+    //   能直接访问 protected 的 ClassPrivate（从 UObject 继承）和 private 的
+    //   SuperClass（UClass 自己的成员）。
+    // ------------------------------------------------------------------
+    static void BootstrapWire(UClass* ObjClass, UClass* ClassOfClassesPtr);
 
 private:
     std::string             ClassName;

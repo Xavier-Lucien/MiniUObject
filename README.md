@@ -81,7 +81,7 @@ cmd /c "main.exe & pause"                  # 用 cmd 跑，渲染最稳
 
 | 差异 | 原因 | 修复时机 |
 |------|------|---------|
-| `UClass` 暂时不继承 `UObject` | UE 真实结构是 `UClass : UStruct : UField : UObject`，但要让 UClass 是 UObject，先需要 `GUObjectArray` 才能给它分配 InternalIndex；这是经典的"鸡生蛋"问题，UE 自己也是用"特殊构造 + 启动期回填" 解决的。 | 后续单独的小步（GUObjectArray 已就位，不在 Step 4 一起做是为了让 Step 4 专注 FProperty） |
+| ~~`UClass` 暂时不继承 `UObject`~~ ✅ Step 6 进阶已修复 | UE 真实结构是 `UClass : UStruct : UField : UObject`。我们的极简版直接 `UClass : UObject`（跳过 UStruct / UField 两层）。通过 `FReflectionBootstrap`（一次性原子构造 UObject 的 UClass + UClass 的 UClass）+ `PendingClassFixups` 回填解决了鸡生蛋问题，并把 UClass 实例自动标记为 `RF_RootSet` 防止 GC 误删。详见 `UClass.h` 的 bootstrap 注释。 | ✅ Step 6 进阶 |
 | 派生类的 `ClassPrivate` 在基类构造时被钉死 | 需要在派生类构造函数尾部手动纠正 / 或交给 NewObject 在分配阶段写对 | Step 4 演示用例已经手动纠正（在派生类构造函数尾部 `ClassPrivate = StaticClass()`），完整修复（让 NewObject 统一处理）留到后续 Step |
 | 没有 `FName` 字符串池 | 用 `std::string` 顶替，原理一致（字符串池里的索引），不影响理解反射 | 后续可选 |
 | 没有 `TObjectPtr` 弱引用 | 直接用裸指针，GC 阶段会引入引用追踪 | Step 6 |

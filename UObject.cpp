@@ -22,7 +22,25 @@
 
 // ----------------------------------------------------------------------------
 // UObject::StaticClass()
-//   函数内 static —— 反射系统的"奇点"
+// ----------------------------------------------------------------------------
+//  Step 6 进阶（UClass : UObject 之后）：
+//      UObject::StaticClass 不再用本地 `static UClass Instance(...)` —— 改为
+//      委托给 UClass.cpp 里的【共享 Bootstrap 结构】。
+//
+//      原因：UClass 现在继承自 UObject。这意味着每个 UClass 实例本身也是一个
+//            UObject —— 它也需要"自己的类"（ClassPrivate）。而 UClass 的类
+//            就是 UClass::StaticClass()。形成经典先有鸡还是先有蛋：
+//
+//                想构造 UObject's UClass  → 需要 UClass::StaticClass() 已经存在
+//                想构造 UClass's UClass   → 需要 UObject::StaticClass() 已经存在
+//
+//      解法：把"UObject 的 UClass"和"UClass 的 UClass"一起在一个 Bootstrap 结构
+//            里【同时构造】，构造完成后再统一回填 ClassPrivate / SuperClass。
+//            实际细节在 UClass.cpp 的 FReflectionBootstrap 里实现。
+//
+//  对应 UE 真版：Z_Construct_UClass_UObject_Statics::ConstructUClass 和
+//                Z_Construct_UClass_UClass_Statics::ConstructUClass 互相配合，
+//                配合 GetPrivateStaticClassBody 的"启动期 ClassPrivate 回填"。
 // ----------------------------------------------------------------------------
 //
 //  ★ 这一行 `static UClass Instance("Object", nullptr);` 是整个反射系统能跑起来
@@ -84,33 +102,37 @@
 // ----------------------------------------------------------------------------
 UClass* UObject::StaticClass()
 {
-    // Step 5：第三个参数注册 ClassConstructor，让 UObject 自己也能造 CDO。
-    // 这是为了让 main.cpp Phase 2 的"父类 CDO 先递归就位"演示完整可见
-    // —— 不然 AActor::CreateDefaultObject 会发现 UObject 这层没注册 ClassConstructor
-    // 跳过，最终只见 Actor 和 MyCharacter 的 CDO，看不到祖先链顶层。
-    static UClass Instance("Object",
-                           /*SuperClass=*/nullptr,
-                           &MakeDefaultClassConstructor<UObject>);
-    return &Instance;
+    // Step 6 进阶：委托给 UClass 的共享 Bootstrap，让 UObject's UClass 和
+    // UClass's UClass 在同一个静态结构里被原子构造（避免单独 magic static
+    // 的相互递归再入问题）。
+    return UClass::GetBootstrapObjectClass();
 }
 
 // ----------------------------------------------------------------------------
 // 构造（普通对象路径）
-//   InternalIndex 现在来自 GUObjectArray，不再是简单计数器
-//   ObjectFlags 默认 RF_NoFlags —— Step 5 起 NewObject 走这条 ctor
+//   InternalIndex 现在来自 GUObjectArray
+//   ObjectFlags 默认 RF_NoFlags
+//
+//  Step 6 进阶：ClassPrivate 不再回退到 StaticClass() —— 调用方必须显式传入
+//                有效的 UClass*。【唯一例外】是 UClass 自己的 bootstrap 路径：
+//                UClass 构造时调 UObject(name, nullptr)，把 ClassPrivate 留作
+//                nullptr，由 UClass 构造函数体后续从 GClassOfClasses 回填。
+//                （UE 真版 GetPrivateStaticClassBody 同样要求外部传入 ClassPrivate
+//                  或后期回填。）
 // ----------------------------------------------------------------------------
 UObject::UObject(const std::string& InName, UClass* InClass)
-    : InternalIndex(-1)   // 先占位，下面登记后写入
+    : InternalIndex(-1)
     , ObjectFlags(RF_NoFlags)
-    , ClassPrivate(InClass ? InClass : StaticClass())
+    , ClassPrivate(InClass)   // 直接存；bootstrap 时是 nullptr，由 UClass 回填
     , NamePrivate(InName)
 {
-    // 把自己登记到全局对象表
     InternalIndex = GUObjectArray.AllocateUObjectIndex(this);
 
     std::cout << "[UObject] +Construct  #" << InternalIndex
               << "  Name=" << NamePrivate
-              << "  Class=" << ClassPrivate->GetClassName()
+              << "  Class="
+              << (ClassPrivate ? ClassPrivate->GetClassName()
+                               : std::string("<bootstrap>"))
               << std::endl;
 }
 
@@ -125,7 +147,7 @@ UObject::UObject(const std::string& InName, UClass* InClass)
 UObject::UObject(const std::string& InName, UClass* InClass, EObjectFlags InFlags)
     : InternalIndex(-1)
     , ObjectFlags(InFlags)
-    , ClassPrivate(InClass ? InClass : StaticClass())
+    , ClassPrivate(InClass)   // Step 6 进阶：与上面一致，不再回退到 StaticClass()
     , NamePrivate(InName)
 {
     InternalIndex = GUObjectArray.AllocateUObjectIndex(this);
@@ -134,7 +156,9 @@ UObject::UObject(const std::string& InName, UClass* InClass, EObjectFlags InFlag
     std::cout << "[UObject] +Construct  #" << InternalIndex
               << (bIsCDO ? "  [CDO]" : "")
               << "  Name=" << NamePrivate
-              << "  Class=" << ClassPrivate->GetClassName()
+              << "  Class="
+              << (ClassPrivate ? ClassPrivate->GetClassName()
+                               : std::string("<bootstrap>"))
               << std::endl;
 }
 
@@ -144,9 +168,16 @@ UObject::UObject(const std::string& InName, UClass* InClass, EObjectFlags InFlag
 // ----------------------------------------------------------------------------
 UObject::~UObject()
 {
+    // Step 6 进阶：UClass::StaticClass() 这一类"class-of-classes"对象的
+    // ClassPrivate 指向自己（自引用）。在进程退出阶段它先析构 UClass 派生
+    // 成员（包括 ClassName）—— 此刻读 ClassPrivate->GetClassName() 是读已析构
+    // 的字符串，UB。所以这里特判 ClassPrivate == this，只标记 <self>。
     std::cout << "[UObject] -Destruct   #" << InternalIndex
               << "  Name=" << NamePrivate
-              << "  Class=" << (ClassPrivate ? ClassPrivate->GetClassName() : "<null>")
+              << "  Class="
+              << (ClassPrivate == this ? std::string("<self>")
+                 : ClassPrivate        ? ClassPrivate->GetClassName()
+                                       : std::string("<null>"))
               << std::endl;
 
     GUObjectArray.FreeUObjectIndex(this);

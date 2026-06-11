@@ -1,40 +1,191 @@
 // ============================================================================
-//  MiniUObject - Step 5: UClass 实现（加 CDO + ClassConstructor）
+//  MiniUObject - Step 6 进阶: UClass : UObject 的实现
 // ----------------------------------------------------------------------------
 //  对应 UE 源码：Engine/Source/Runtime/CoreUObject/Private/UObject/Class.cpp
+//
+//  本文件最大变化是【FReflectionBootstrap】+【PendingClassFixups】两件事，
+//  它们解决"UClass 继承 UObject 引出的鸡生蛋"。详细推演见 UClass.h 注释。
 // ============================================================================
 
 #include "UClass.h"
 #include "UObject.h"
+#include "UObjectArray.h"
 #include "FProperty.h"
+#include "GarbageCollection.h"
 
 #include <iostream>
+#include <vector>
+
+// ============================================================================
+//  Bootstrap 内部状态 —— 仅本翻译单元可见
+// ----------------------------------------------------------------------------
+//  GClassOfClasses
+//      bootstrap 完成后指向 UClass 自己的 UClass（class-of-classes）。
+//      构造任意 UClass 时，如果它已就位，新 UClass 的 ClassPrivate 立刻指它；
+//      如果还没就位（说明我们正处在 bootstrap 中段），暂存进 PendingClassFixups
+//      等会回填。
+//
+//  PendingClassFixups
+//      bootstrap 完成前已被构造的所有 UClass 实例的列表。FReflectionBootstrap
+//      的构造函数体末尾一次性扫这张表把每个 ClassPrivate 写好。
+// ============================================================================
+namespace {
+
+UClass* GClassOfClasses = nullptr;
+
+std::vector<UClass*>& PendingClassFixups()
+{
+    static std::vector<UClass*> v;
+    return v;
+}
 
 // ----------------------------------------------------------------------------
-// 构造
+// FReflectionBootstrap —— 共享原子构造结构
+//
+//   一个 magic-static FReflectionBootstrap 实例同时持有：
+//       ObjectClass     —— 对应 UObject 类型
+//       ClassOfClasses  —— 对应 UClass 类型本身
+//
+//   两个 UClass 都【在该结构构造】期间被构造（成员初始化列表里），
+//   构造函数体在它俩都 alive 之后才运行，那时再做四件事：
+//     (a) 设 GClassOfClasses = &ClassOfClasses
+//     (b) 设 ClassOfClasses.SuperClass = &ObjectClass   ← UClass : UObject 的继承关系
+//     (c) 扫描 PendingClassFixups，把每个 UClass 的 ClassPrivate 设为
+//         &ClassOfClasses（含 ObjectClass 和 ClassOfClasses 自己；ClassOfClasses
+//         自指 = 自己的"类型"是自己）
+//     (d) 清空 pending
+//
+//   注意：这两个成员构造时 UObject 基类 ctor 收到 InClass=nullptr，所以它们的
+//         ClassPrivate 暂时为 nullptr —— 全靠 (c) 的回填。
 // ----------------------------------------------------------------------------
+struct FReflectionBootstrap
+{
+    UClass ObjectClass;
+    UClass ClassOfClasses;
+
+    FReflectionBootstrap()
+        : ObjectClass("Object",
+                      /*Super=*/nullptr,
+                      &MakeDefaultClassConstructor<UObject>)
+        , ClassOfClasses("Class",
+                         /*Super=*/nullptr,   // (b) 中回填
+                         /*Ctor=*/nullptr)    // UClass 暂不参与 CDO 路径
+    {
+        // 调 UClass 的内部接线函数完成 (a)~(d)
+        UClass::BootstrapWire(&ObjectClass, &ClassOfClasses);
+    }
+};
+
+FReflectionBootstrap& GetBootstrap()
+{
+    // C++ magic static：第一次访问时构造，线程安全，全程序仅 1 份
+    static FReflectionBootstrap Inst;
+    return Inst;
+}
+
+} // anonymous namespace
+
+// ============================================================================
+//  UClass::StaticClass / UClass::GetBootstrapObjectClass
+// ----------------------------------------------------------------------------
+//  两个入口都路由到同一个 FReflectionBootstrap —— 谁先被调用谁就触发整个
+//  bootstrap，另一个之后直接拿到结果。
+// ============================================================================
+UClass* UClass::StaticClass()
+{
+    return &GetBootstrap().ClassOfClasses;
+}
+
+UClass* UClass::GetBootstrapObjectClass()
+{
+    return &GetBootstrap().ObjectClass;
+}
+
+// ============================================================================
+//  UClass::BootstrapWire —— 接线
+// ----------------------------------------------------------------------------
+//  设为 UClass 的 private static 函数，让它能直接访问 SuperClass / ClassPrivate
+//  等 protected 成员（ClassPrivate 是 UObject 的 protected，被 UClass 继承）。
+// ============================================================================
+void UClass::BootstrapWire(UClass* ObjClass, UClass* ClassOfClassesPtr)
+{
+    GClassOfClasses = ClassOfClassesPtr;
+
+    // (b) UClass : UObject 的继承关系
+    ClassOfClassesPtr->SuperClass = ObjClass;
+
+    // (c) 回填所有"在 bootstrap 中段被构造"的 UClass 的 ClassPrivate
+    //     —— 至少包含 ObjClass 和 ClassOfClassesPtr 自己；
+    //        如果用户先调过 AMyCharacter::StaticClass() 触发了一连串
+    //        StaticClass()，这些更早期的 UClass 也都在 pending 里。
+    for (UClass* C : PendingClassFixups())
+    {
+        C->ClassPrivate = ClassOfClassesPtr;
+        std::cout << "[UClass]   bootstrap-fixup  '" << C->GetName()
+                  << "'.ClassPrivate = '" << ClassOfClassesPtr->GetName() << "'"
+                  << (C == ClassOfClassesPtr ? "  (self-reference)" : "")
+                  << std::endl;
+    }
+    PendingClassFixups().clear();
+
+    std::cout << "[UClass]   bootstrap ready: ObjectClass=#"
+              << ObjClass->GetUniqueID()
+              << "  ClassOfClasses=#" << ClassOfClassesPtr->GetUniqueID()
+              << std::endl;
+}
+
+// ============================================================================
+//  UClass 构造
+// ----------------------------------------------------------------------------
+//  关键流程：
+//    1) 调 UObject 基类 ctor，传 InClass=nullptr —— 这避免了 UObject ctor
+//       回去找 StaticClass()（那会触发递归）。
+//    2) 设 UClass 自己的成员（ClassName / SuperClass / ClassConstructor）。
+//    3) 如果 GClassOfClasses 已经就位，立刻设 ClassPrivate；否则进 pending。
+//    4) SetFlags(RF_RootSet)：UClass 实例活在 .data 段，GC 不准 delete。
+// ============================================================================
 UClass::UClass(const std::string& InClassName,
                UClass*            InSuperClass,
                ClassConstructorType InClassConstructor)
-    : ClassName(InClassName)
+    : UObject(InClassName, /*InClass=*/nullptr)   // bootstrap-style：稍后回填 ClassPrivate
+    , ClassName(InClassName)
     , SuperClass(InSuperClass)
     , ClassConstructor(InClassConstructor)
 {
+    if (GClassOfClasses)
+    {
+        // Bootstrap 已就绪：直接绑定
+        ClassPrivate = GClassOfClasses;
+    }
+    else
+    {
+        // 还在 bootstrap 中段：登记到 pending，等会统一回填
+        PendingClassFixups().push_back(this);
+    }
+
+    // UClass 实例是 GC 根（避免 GC 试图 delete 一个 .data 段的对象）
+    SetFlags(RF_RootSet);
+
     std::cout << "[UClass]  +Register  Class=" << ClassName
               << "  Super=" << (SuperClass ? SuperClass->GetClassName() : "<none>")
               << (ClassConstructor ? "  [has ctor]" : "  [no ctor]")
+              << "  [RootSet]"
               << std::endl;
 }
 
 // ----------------------------------------------------------------------------
-// 析构 —— 把这个 UClass 拥有的 FProperty* 和 CDO 全部 delete
+// 析构
 //
-//   UClass 实例几乎都活在 magic static 里（StaticClass()），析构会发生在
-//   程序退出阶段。这里不做日志（避免在静态析构期访问可能已死的 std::cout），
-//   只是负责把 new 出来的资源还回去。
+//   注意 ~UClass 的执行顺序（C++ 标准 destruct order）：
+//     1) UClass::~UClass 函数体 ↓（这里）
+//     2) UClass 成员反序析构（ClassConstructor / ClassDefaultObject / Properties /
+//                              SuperClass / ClassName）
+//     3) UObject::~UObject 函数体（打印日志 + GUObjectArray.FreeUObjectIndex）
+//     4) UObject 成员反序析构
 //
-//   Step 5 新增：delete CDO。CDO 是 new 出来的 UObject 实例；UE 真版交给 GC，
-//   我们手动 delete 即可，行为等价。
+//   ⚠️ 第 3 步的日志若要打印 ClassPrivate->GetClassName()，而 ClassPrivate 指
+//      自己（class-of-classes 自引用）的情况下，ClassName 已在第 2 步析构！
+//      所以 UObject::~UObject 里特判 `ClassPrivate == this -> "<self>"`。
 // ----------------------------------------------------------------------------
 UClass::~UClass()
 {
@@ -52,37 +203,19 @@ UClass::~UClass()
 
 // ----------------------------------------------------------------------------
 // IsChildOf —— 沿父链向上找
-//
-//   语义：this 是不是 Other 的（直接或间接）派生类？
-//
-//   A->IsChildOf(A) == true   （UE 里规定"自己也是自己的子类"）
-//   A->IsChildOf(B) == true   当 A 的某个祖先就是 B
-//
-//   例： APawn(SuperClass=AActor) -> AActor(SuperClass=UObject) -> UObject(nullptr)
-//        APawn::StaticClass()->IsChildOf(UObject::StaticClass())
-//        = walks: APawn -> AActor -> UObject == Other ✓
 // ----------------------------------------------------------------------------
 bool UClass::IsChildOf(const UClass* Other) const
 {
-    if (!Other)
-    {
-        return false;
-    }
-
-    // 从 this 开始，一路向上找，看能不能撞到 Other
+    if (!Other) return false;
     for (const UClass* Cur = this; Cur != nullptr; Cur = Cur->SuperClass)
     {
-        if (Cur == Other)
-        {
-            return true;
-        }
+        if (Cur == Other) return true;
     }
     return false;
 }
 
 // ----------------------------------------------------------------------------
-// DumpInheritance —— 打印继承链
-//   "Pawn <- Actor <- Object"
+// DumpInheritance
 // ----------------------------------------------------------------------------
 void UClass::DumpInheritance() const
 {
@@ -90,10 +223,7 @@ void UClass::DumpInheritance() const
     for (const UClass* Cur = this; Cur != nullptr; Cur = Cur->SuperClass)
     {
         std::cout << Cur->ClassName;
-        if (Cur->SuperClass)
-        {
-            std::cout << " <- ";
-        }
+        if (Cur->SuperClass) std::cout << " <- ";
     }
     std::cout << std::endl;
 }
@@ -101,12 +231,6 @@ void UClass::DumpInheritance() const
 // ============================================================================
 //  Step 4: 属性元数据
 // ============================================================================
-
-// ----------------------------------------------------------------------------
-// AddProperty —— 注册一个字段到这个 UClass
-//   - 取得 Prop 的所有权（UClass 析构时统一 delete）
-//   - 只追加；UE 真实版没有"按 offset 排序"的保证，我们也按注册顺序排
-// ----------------------------------------------------------------------------
 void UClass::AddProperty(FProperty* Prop)
 {
     if (!Prop) return;
@@ -120,28 +244,13 @@ void UClass::AddProperty(FProperty* Prop)
               << std::endl;
 }
 
-// ----------------------------------------------------------------------------
-// FindProperty —— 按名字找字段，沿 SuperClass 链向上递归
-//
-//   语义：和 UE 的 UStruct::FindPropertyByName 一致 —— "按名字找字段"
-//        应该看到完整继承（子类没声明就到父类找）。
-//
-//   ⚠️ 与 GetProperties() 的差别：
-//        GetProperties()    → 只返回这个类自己声明的字段（不含父类）
-//        FindProperty(name) → 沿继承链找（含父类）
-//        这两个语义在 UE 里也是分开的，因为有些场景需要"只看本类新增字段"
-//        （比如打印差异），有些场景需要"按名字找到任意祖先字段"（比如序列化）。
-// ----------------------------------------------------------------------------
 FProperty* UClass::FindProperty(const std::string& InName) const
 {
     for (const UClass* Cur = this; Cur != nullptr; Cur = Cur->SuperClass)
     {
         for (FProperty* P : Cur->Properties)
         {
-            if (P && P->GetName() == InName)
-            {
-                return P;
-            }
+            if (P && P->GetName() == InName) return P;
         }
     }
     return nullptr;
@@ -150,18 +259,6 @@ FProperty* UClass::FindProperty(const std::string& InName) const
 // ============================================================================
 //  Step 5: CDO 实现
 // ============================================================================
-
-// ----------------------------------------------------------------------------
-// GetDefaultObject —— 懒构造入口
-//
-//   对应 UE：Class.h:3509
-//       if (ClassDefaultObject == nullptr && bCreateIfNeeded)
-//           InternalCreateDefaultObjectWrapper();
-//       return ClassDefaultObject;
-//
-//   bCreateIfNeeded=false 用在"想看 CDO 是不是已经构造好了，没好就别触发"的
-//   场景（UE 真版 GC 标记阶段会用）。我们这里实现成同样语义。
-// ----------------------------------------------------------------------------
 UObject* UClass::GetDefaultObject(bool bCreateIfNeeded)
 {
     if (ClassDefaultObject == nullptr && bCreateIfNeeded)
@@ -171,55 +268,23 @@ UObject* UClass::GetDefaultObject(bool bCreateIfNeeded)
     return ClassDefaultObject;
 }
 
-// ----------------------------------------------------------------------------
-// CreateDefaultObject —— 真正干活的人
-//
-//   对应 UE：Class.cpp:4951 UObject* UClass::CreateDefaultObject()
-//
-//   极简版的 5 步流程（和 UE 真版一一对应）：
-//
-//     1) 如果 CDO 已存在，直接返回。                    （UE: Class.cpp:4954）
-//     2) 父类的 CDO 先递归造好。                          （UE: Class.cpp:4960~4969）
-//        —— 这是关键：父 CDO 的字段值要被复制到子 CDO，所以父 CDO 必须先存在。
-//     3) 调 ClassConstructor("Default__ClassName", this, RF_ClassDefaultObject)
-//        造一个新的 UObject 实例，C++ 默认 ctor 给字段填硬编码初始值。
-//                                                       （UE: Class.cpp:5005~5020）
-//     4) 把"父 CDO 的字段值"沿继承链拷到刚造好的子 CDO 上。
-//        —— 父类如果在 CDO 上调过 SetSomeField(value)，子类自动继承。
-//                                                       （UE: 由 FObjectInitializer
-//                                                              内部 InitProperties 完成）
-//     5) 调 CDO->PostInitProperties()。                  （UE: UObjectGlobals.cpp:4378）
-//
-//   注意 UE 真版还有一堆 EDL（Event Driven Loader）/ Blueprint 重生 / Sparse
-//   Delegate 注册等分支，我们只保留主干。
-// ----------------------------------------------------------------------------
 UObject* UClass::CreateDefaultObject()
 {
-    // 1) 已经存在？直接返回，符合"幂等"语义
-    if (ClassDefaultObject != nullptr)
-    {
-        return ClassDefaultObject;
-    }
+    if (ClassDefaultObject != nullptr) return ClassDefaultObject;
 
     if (!ClassConstructor)
     {
         std::cerr << "[UClass]  CreateCDO  Class=" << ClassName
-                  << "  ✗ no ClassConstructor registered, abort\n";
+                  << "  no ClassConstructor registered, abort\n";
         return nullptr;
     }
 
-    // 2) 父类 CDO 先就位（递归终止条件：UObject::StaticClass() 的 SuperClass==nullptr）
-    //    这里只取"副作用"——把父类 CDO 递归创建出来，从而在 GUObjectArray 里能看到
-    //    "父 CDO 先于子 CDO 构造"的顺序。父类字段的默认值不靠这里手动拷，而是靠下面
-    //    第 3 步的 C++ 构造函数链自然传播（原因详见第 4 步注释）。
+    // 父类 CDO 先递归就位（只取副作用；父类字段默认值靠下面的 C++ ctor 链传播，不手动拷）
     if (SuperClass)
     {
         SuperClass->GetDefaultObject(/*bCreateIfNeeded=*/true);
     }
 
-    // 3) 用 ClassConstructor 造 CDO 实例
-    //    名字格式 "Default__ClassName" —— 对应 UE 真版 DEFAULT_OBJECT_PREFIX
-    //    （ObjectMacros.h:715  #define DEFAULT_OBJECT_PREFIX TEXT("Default__")）
     const std::string CDOName = "Default__" + ClassName;
     std::cout << "[UClass]   CreateCDO  Class=" << ClassName
               << "  -> '" << CDOName << "'"
@@ -227,37 +292,28 @@ UObject* UClass::CreateDefaultObject()
 
     ClassDefaultObject = ClassConstructor(this, CDOName, RF_ClassDefaultObject);
 
-    // 4) 为什么这里【不】从父类 CDO 拷字段值？
-    //    -----------------------------------------------------------------
-    //    本实现的默认值来源【只有一个】：C++ 构造函数（成员初值 / ctor body）。
-    //    造子类 CDO 走的是 ClassConstructor = `new AMyCharacter(...)`，C++ 会：
-    //        先跑父类 ctor（把继承来的字段设成父类默认值）
-    //        再跑子类 ctor（子类可以在这里覆盖继承字段）
-    //    所以子类 CDO 一构造完，字段值就【已经正确】——父类默认值 + 子类覆盖
-    //    都已就位，无需再手动从父 CDO 拷。
-    //
-    //    ⚠️ 历史 bug（已移除）：这里曾有一段"沿继承链从父 CDO 拷父字段"的循环。
-    //       它在子 ctor 跑完【之后】才拷，会用父 CDO 的旧值把子类 ctor 对继承
-    //       字段的覆盖【冲掉】；而且该 CDO 随后被 NewObject 整体拷给每个实例，
-    //       导致所有实例都继承到错误的值。在纯 C++ ctor 模型下，这一步既多余
-    //       （父默认值 ctor 链已传播）又有害（冲掉子类覆盖），故删除。
-    //
-    //    备注（与 UE 源码对照，已核实）：
-    //      · Class.cpp `UClass::CreateDefaultObject()`：也是先
-    //        `ParentClass->GetDefaultObject()` 递归造父 CDO，然后
-    //        `(*ClassConstructor)(FObjectInitializer(CDO, ParentDefaultObject, InitOptions))`。
-    //        但 `InitOptions |= InitializeProperties` 只在【非原生类】
-    //        `!HasAnyClassFlags(CLASS_Native | CLASS_Intrinsic)`（即蓝图类）时才加。
-    //      · UObjectGlobals.cpp `FObjectInitializer::InitProperties()`：
-    //        `bNeedInitialize = !Class->HasAnyClassFlags(CLASS_Native | CLASS_Intrinsic)`，
-    //        且当 DefaultData 就是本类 CDO 时【什么都不拷】，原话注释：
-    //        "CDO data is already initialized in the object's constructor."
-    //    即：对【原生 C++ 类】，UE 同样以 C++ 构造函数为唯一默认值来源，不用父 CDO
-    //    覆盖字段；"子 CDO 继承父 CDO 运行期改过的默认值 + reinstancing"是蓝图类专属
-    //    路径。我们这个极简版只建模原生类，故删除那段拷贝、与 UE 行为对齐。
+    // 不从父 CDO 拷字段：默认值来源只有 C++ 构造函数（父 ctor 先跑铺底、子 ctor 可覆盖），
+    // 子 CDO 构造完即正确。原先此处从父 CDO 拷父字段，会冲掉子类覆盖且属多余，已删除。
+    // （UE 对原生类同理：InitProperties 见到 DefaultData==本类 CDO 时什么都不拷。）
 
-    // 5) 让 CDO 自己跑一次 PostInitProperties（运行期补初始化口子）
     ClassDefaultObject->PostInitProperties();
 
     return ClassDefaultObject;
+}
+
+// ============================================================================
+//  Step 6 进阶: AddReferencedObjects（GC 引用追踪）
+// ----------------------------------------------------------------------------
+//   UClass 自身没有用 AddProperty 注册过反射字段，所以基类的反射驱动版
+//   AddReferencedObjects 什么也找不到。这里手写一份显式列举：
+//     - SuperClass     —— UClass 实例
+//     - ClassDefaultObject —— CDO
+//   这是 UE 真版 UClass::AddReferencedObjects 的等价物（剥掉 Interfaces /
+//   ClassConfigName / FuncMap 等高级特性）。
+// ============================================================================
+void UClass::AddReferencedObjects(FReferenceCollector& Collector)
+{
+    UObject::AddReferencedObjects(Collector);   // 基类先走（反射驱动，目前无字段）
+    if (SuperClass)         Collector.AddReference(SuperClass);
+    if (ClassDefaultObject) Collector.AddReference(ClassDefaultObject);
 }

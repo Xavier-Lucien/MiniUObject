@@ -182,6 +182,47 @@ int main()
     (void)RawHero;
     std::cout << "→ TutorialHero is now orphan (no roots/refs) — GC will reap it later\n";
 
+    // ==================================================================
+    // Phase 0.5: UClass : UObject —— 现在 UClass 也是 UObject
+    // ------------------------------------------------------------------
+    //   这一步要观察：
+    //     (a) 每个 UClass 实例都有 InternalIndex —— 它们进了 GUObjectArray
+    //     (b) UClass::StaticClass()->GetClass() == UClass::StaticClass()
+    //         ↑ class-of-classes 自引用 —— 反射元的"封口"
+    //     (c) UObject::StaticClass()->GetClass() == UClass::StaticClass()
+    //     (d) AMyCharacter::StaticClass()->GetClass() == UClass::StaticClass()
+    //         ↑ 任何类型对象的类型，都是 UClass
+    //     (e) UClass 实例自带 RF_RootSet —— GC 永远不动它们
+    // ==================================================================
+    std::cout << "\n-- Phase 0.5: UClass : UObject (meta-class relationships) --\n";
+
+    UClass* ObjClass    = UObject::StaticClass();
+    UClass* ClassClass  = UClass::StaticClass();
+    UClass* ActorClass  = AActor::StaticClass();
+    UClass* MyCharClass = AMyCharacter::StaticClass();
+
+    auto printMeta = [](const char* tag, UClass* C) {
+        std::cout << "  " << tag
+                  << "  #"        << C->GetUniqueID()
+                  << "  Name="    << C->GetName()
+                  << "  Class="   << C->GetClass()->GetName()
+                  << "  Super="   << (C->GetSuperClass() ? C->GetSuperClass()->GetName() : "<none>")
+                  << "  RootSet=" << (C->HasAnyFlags(RF_RootSet) ? "yes" : "no")
+                  << "\n";
+    };
+    printMeta("UObject::StaticClass()      ", ObjClass);
+    printMeta("UClass::StaticClass()       ", ClassClass);
+    printMeta("AActor::StaticClass()       ", ActorClass);
+    printMeta("AMyCharacter::StaticClass() ", MyCharClass);
+
+    std::cout << "\nMeta-relationships:\n"
+              << "  UClass::StaticClass()->GetClass() == UClass::StaticClass()  ? "
+              << (ClassClass->GetClass() == ClassClass ? "YES (self-reference)" : "no") << "\n"
+              << "  UObject::StaticClass()->GetClass() == UClass::StaticClass() ? "
+              << (ObjClass->GetClass() == ClassClass ? "YES" : "no") << "\n"
+              << "  AMyCharacter::StaticClass()->IsA(UClass::StaticClass())     ? "
+              << (MyCharClass->IsA(ClassClass) ? "YES" : "no") << "\n";
+
     // ------------------------------------------------------------------
     // Phase 1: 创建对象 + 建立引用关系
     // ------------------------------------------------------------------
