@@ -38,6 +38,7 @@
 #include "UObjectGlobals.h"
 #include "FProperty.h"
 #include "GarbageCollection.h"
+#include "TObjectPtr.h"
 
 #include <iostream>
 #include <cstddef>
@@ -73,7 +74,14 @@ public:
     int32_t     Health      = 100;
     float       Speed       = 5.5f;
     std::string DisplayName = "<unnamed>";
-    UObject*    Target      = nullptr;
+
+    // ★ Step 6 进阶：Target 从裸 UObject* 升级为 TObjectPtr<AMyCharacter>
+    //   - 类型更严格：只能装 AMyCharacter*（或其派生类）
+    //   - 内存布局等价裸指针：sizeof 不变、offsetof 仍然能拿到字段位置
+    //   - 反射 / GC 不用动：FObjectProperty 通过 reinterpret_cast<UObject**>
+    //     在字段偏移上读 8 字节 —— 此处恰好就是个 AMyCharacter*，
+    //     单继承下 AMyCharacter* 和 UObject* 数值相等，引用追踪照样工作
+    TObjectPtr<AMyCharacter> Target = nullptr;
 
     static UClass* StaticClass()
     {
@@ -114,12 +122,70 @@ public:
 // ============================================================================
 int main()
 {
-    std::cout << "===== Step 6: Mark & Sweep GC =====\n\n";
+    std::cout << "===== Step 6: Mark & Sweep GC + TObjectPtr<T> =====\n\n";
+
+    // ==================================================================
+    // Phase 0: TObjectPtr<T> 模板课
+    // ------------------------------------------------------------------
+    //   这一段不调任何 UObject 系统，纯粹演示【模板类】的几个核心性质：
+    //
+    //     (a) 实例化是"编译期复印"—— 每个 <T> 是独立类型
+    //     (b) sizeof 等于裸指针，零运行期开销
+    //     (c) 派生类指针能装父类 TObjectPtr（SFINAE + enable_if 控制）
+    //     (d) operator-> 和隐式 T* 转换让它"用起来像指针"
+    //     (e) static_assert 在编译期挡住不合法的 T
+    // ==================================================================
+    std::cout << "-- Phase 0: TObjectPtr<T> template walkthrough --\n";
+
+    // (a) + (b) 不同 <T> 是不同类型，但 sizeof 都等于裸指针
+    std::cout << "sizeof(void*)                       = " << sizeof(void*)                        << "\n";
+    std::cout << "sizeof(UObject*)                    = " << sizeof(UObject*)                     << "\n";
+    std::cout << "sizeof(TObjectPtr<UObject>)         = " << sizeof(TObjectPtr<UObject>)          << "\n";
+    std::cout << "sizeof(TObjectPtr<AActor>)          = " << sizeof(TObjectPtr<AActor>)           << "\n";
+    std::cout << "sizeof(TObjectPtr<AMyCharacter>)    = " << sizeof(TObjectPtr<AMyCharacter>)     << "\n";
+    std::cout << "→ 全是 " << sizeof(void*) << " 字节，TObjectPtr<T> 内只放一个 T* 指针\n\n";
+
+    // 先造一个对象供下面演示
+    AMyCharacter* RawHero = NewObject<AMyCharacter>("TutorialHero");
+
+    // (c) 派生类 → 父类的"模板转换 ctor"
+    TObjectPtr<AMyCharacter> SpecificPtr = RawHero;     // 普通 ctor: T*  → TObjectPtr<T>
+    TObjectPtr<AActor>       ActorPtr    = SpecificPtr; // 模板转换 ctor: TObjectPtr<AMyCharacter> → TObjectPtr<AActor>
+    TObjectPtr<UObject>      ObjPtr      = SpecificPtr; // 同上
+
+    std::cout << "SpecificPtr (TObjectPtr<AMyCharacter>) -> " << SpecificPtr->GetName() << "\n";
+    std::cout << "ActorPtr    (TObjectPtr<AActor>)       -> " << ActorPtr->GetName()    << "\n";
+    std::cout << "ObjPtr      (TObjectPtr<UObject>)      -> " << ObjPtr->GetName()      << "\n";
+    std::cout << "→ 三个 TObjectPtr 指向同一个对象，类型不同但数据相同\n\n";
+
+    // (d) operator-> / 隐式 T* / nullptr
+    if (SpecificPtr)                              // 隐式转 T* → 走 if(p) 习惯
+    {
+        std::cout << "SpecificPtr->Health = "     // operator->
+                  << SpecificPtr->Health << "\n";
+    }
+    SpecificPtr = nullptr;                        // operator=(nullptr_t)
+    std::cout << "After =nullptr, bool(SpecificPtr) = "
+              << (SpecificPtr ? "true" : "false") << "\n\n";
+
+    // (e) 不合法用法（解开注释就编译失败 —— 模板的"编译期防御"演示）
+    //
+    //   // ① static_assert 触发：int 不是 UObject 的派生类
+    //   TObjectPtr<int> BadPtr1;
+    //
+    //   // ② SFINAE 剔除：UObject 不是 AMyCharacter 的派生类，
+    //   //                 模板转换 ctor 不参与重载，没有可用构造函数
+    //   TObjectPtr<UObject>      base = ObjPtr;
+    //   TObjectPtr<AMyCharacter> derived = base;     // ✗ no matching ctor
+
+    // 这个临时对象不再被引用 —— 留给后面 GC 自动回收（演示 GC 能找到它）
+    (void)RawHero;
+    std::cout << "→ TutorialHero is now orphan (no roots/refs) — GC will reap it later\n";
 
     // ------------------------------------------------------------------
     // Phase 1: 创建对象 + 建立引用关系
     // ------------------------------------------------------------------
-    std::cout << "-- Phase 1: create objects + establish references --\n";
+    std::cout << "\n-- Phase 1: create objects + establish references --\n";
 
     AMyCharacter* Hero1  = NewObject<AMyCharacter>("Hero1");
     AMyCharacter* Hero2  = NewObject<AMyCharacter>("Hero2");
@@ -153,7 +219,7 @@ int main()
     std::cout << "\n-- Phase 3: first CollectGarbage --\n";
     int32_t collected1 = CollectGarbage();
     std::cout << "Collected " << collected1 << " object(s). "
-              << "Expected: 1 (Loner)\n";
+              << "Expected: 2 (Loner + TutorialHero from Phase 0)\n";
 
     std::cout << "\n[GUObjectArray after 1st GC]\n";
     GUObjectArray.DumpAllObjects();
