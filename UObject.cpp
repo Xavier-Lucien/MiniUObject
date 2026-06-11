@@ -183,6 +183,35 @@ void UObject::PostInitProperties()
 }
 
 // ----------------------------------------------------------------------------
+// AddReferencedObjects —— Step 6 新增
+//
+//   默认实现：利用反射自动追踪。沿 UClass 继承链遍历所有 FObjectProperty，
+//   读出 UObject* 字段值，交给 Collector。
+//   对应 UE 真版：代码生成往 AddReferencedObjects 里插入每个 UPROPERTY(UObject*)
+//   的 ARO_ADD 调用，效果一致。
+// ----------------------------------------------------------------------------
+#include "GarbageCollection.h"
+
+void UObject::AddReferencedObjects(FReferenceCollector& Collector)
+{
+    for (const UClass* Cls = ClassPrivate; Cls != nullptr; Cls = Cls->GetSuperClass())
+    {
+        for (FProperty* P : Cls->GetProperties())
+        {
+            if (!P) continue;
+            if (auto* ObjProp = dynamic_cast<FObjectProperty*>(P))
+            {
+                UObject** Ptr = ObjProp->ContainerPtrToValuePtr<UObject*>(this);
+                if (*Ptr)
+                {
+                    Collector.AddReference(*Ptr);
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
 // DumpObject —— Step 4 起改为【反射驱动】
 //
 //   对比 Step 1–3 的版本：

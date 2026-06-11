@@ -117,12 +117,32 @@ T* NewObject(const std::string& InName = "None")
 }
 
 // ----------------------------------------------------------------------------
-// DeleteObject
-//   - 真实 UE 没有这个接口！UE 用 GC 自动管理。
-//   - 我们 Step 3 还没 GC，先暴露一个手动 delete 给测试用。
-//   - Step 6 GC 上线后，这个函数会被废弃。
+// DeleteObject —— Step 6 起废弃
+//   UE 真版没有这个接口。Step 3~5 用它手动清理，Step 6 起改用 CollectGarbage()。
+//   保留此函数仅为向后兼容演示代码，正常路径应走 GC。
 // ----------------------------------------------------------------------------
 inline void DeleteObject(UObject* Obj)
 {
-    delete Obj;   // 析构会自动调 GUObjectArray.FreeUObjectIndex
+    delete Obj;
+}
+
+// ----------------------------------------------------------------------------
+// AddToRoot / RemoveFromRoot —— 手动管理 GC 根集
+//
+//   对应 UE：UObjectBase::AddToRoot / RemoveFromRoot
+//      UObjectBaseUtility.h:
+//          void AddToRoot()      { SetFlags(RF_RootSet); }
+//          void RemoveFromRoot() { ClearFlags(RF_RootSet); }
+//
+//   标记为 RF_RootSet 的对象不会被 GC 回收，直到 RemoveFromRoot。
+//   典型用法：GameInstance、World、长生命周期的 Manager 对象。
+// ----------------------------------------------------------------------------
+inline void AddToRoot(UObject* Obj)
+{
+    if (Obj) Obj->SetFlags(RF_RootSet);
+}
+
+inline void RemoveFromRoot(UObject* Obj)
+{
+    if (Obj) Obj->ClearFlags(RF_RootSet);
 }

@@ -44,11 +44,8 @@ class UClass;
 enum EObjectFlags : uint32_t
 {
     RF_NoFlags             = 0x00000000,
-    RF_ClassDefaultObject  = 0x00000010,   // ★ 这一位是 Step 5 主角
-    // 后续 Step 会按 UE 真值继续填：
-    //   RF_ArchetypeObject  = 0x00000020,
-    //   RF_Transient        = 0x00000040,
-    //   RF_RootSet          = ...    （Step 6 GC）
+    RF_ClassDefaultObject  = 0x00000010,   // Step 5：标识 CDO
+    RF_RootSet             = 0x00000100,   // Step 6：GC 不回收带此标志的对象（手动根）
 };
 
 // ============================================================================
@@ -155,6 +152,22 @@ public:
     //     UObjectGlobals.cpp:4378  Obj->PostInitProperties();   ← FObjectInitializer 末尾调
     // ------------------------------------------------------------------
     virtual void PostInitProperties();
+
+    // ------------------------------------------------------------------
+    // AddReferencedObjects（Step 6 新增）—— GC 引用追踪的核心钩子
+    //
+    //   GC Mark 阶段对每个"已标记可达"的对象调一次这个虚函数。
+    //   实现者把自己持有的 UObject* 引用传给 Collector，GC 会继续递归
+    //   标记它们为可达。
+    //
+    //   默认实现：利用反射自动追踪——遍历 UClass 继承链上所有 FObjectProperty，
+    //   读出 UObject* 字段值，交给 Collector。所以只要字段已注册反射，
+    //   派生类通常不需要 override。
+    //
+    //   对应 UE：UObject::AddReferencedObjects（由代码生成自动填充）
+    //           FGCObject::AddReferencedObjects（非 UObject 的 GC 根）
+    // ------------------------------------------------------------------
+    virtual void AddReferencedObjects(class FReferenceCollector& Collector);
 
     virtual void DumpObject() const;
 
