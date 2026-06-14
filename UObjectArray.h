@@ -27,6 +27,7 @@
 
 #include <vector>
 #include <cstdint>
+#include <string>
 
 class UObject;
 
@@ -67,6 +68,14 @@ public:
     UObject* IndexToObject(int32_t Index) const;
     int32_t  GetObjectArrayNum() const { return (int32_t)Objects.size(); }
     int32_t  GetNumLiveObjects() const;   // 排除空槽
+
+    // ------------------------------------------------------------------
+    // FindObjectByName（Step 7 新增）—— 按名字查活对象
+    //   序列化时 FObjectProperty 把引用存成对象名字；反序列化时用这个函数
+    //   把名字解析回当前进程的指针。返回第一个匹配（名字不保证唯一）。
+    //   对应 UE：StaticFindObject / 包加载期 import 解析（FLinkerLoad）。
+    // ------------------------------------------------------------------
+    UObject* FindObjectByName(const std::string& Name) const;
 
     // ------------------------------------------------------------------
     // 迭代 —— 暴露原 vector 给上层遍历用（Step 6 GC 会大量用）

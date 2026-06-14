@@ -69,6 +69,7 @@
 #include <cstdint>
 
 class UObject;
+class FArchive;   // Step 7：前置声明，序列化通道用
 
 // ----------------------------------------------------------------------------
 // FProperty —— 字段描述器基类
@@ -136,6 +137,26 @@ public:
     // ------------------------------------------------------------------
     virtual void CopyCompleteValue(UObject* Dest, const UObject* Src) const = 0;
 
+    // ------------------------------------------------------------------
+    // 反射核心能力 #3（Step 7 新增）：把字段值序列化进 / 反序列化出 FArchive
+    //
+    //   和 GetValueAsString / CopyCompleteValue 一样，每个子类最懂"我这种
+    //   类型怎么读写字节"。但因为 FArchive 的 operator<< 是【方向对称】的，
+    //   这一个函数同时承担了"存"和"读"两件事 —— 调用方（UObject::Serialize）
+    //   完全不关心当前是存还是读。
+    //
+    //   各类型策略：
+    //     int / float : Ar << 字段引用（定长字节）
+    //     string      : Ar << 字段引用（长度前缀 + 字符）
+    //     Object*     : 不能直接存指针（进程重启后地址失效）！存对象的
+    //                   "稳定身份"（我们用名字），读时按名字回 GUObjectArray
+    //                   解析。对应 UE 真版的 FPackageIndex + import/export 表。
+    //
+    //   对应 UE 源码：UnrealType.h  FProperty::SerializeItem(FStructuredArchive...)
+    //              各子类 override（FIntProperty::SerializeItem 等）
+    // ------------------------------------------------------------------
+    virtual void SerializeItem(FArchive& Ar, UObject* Container) const = 0;
+
 protected:
     std::string Name;
     size_t      Offset;
@@ -157,6 +178,7 @@ public:
     const char* GetPropertyTypeName() const override { return "int"; }
     std::string GetValueAsString(const UObject* Container) const override;
     void        CopyCompleteValue (UObject* Dest, const UObject* Src) const override;
+    void        SerializeItem     (FArchive& Ar, UObject* Container) const override;
 };
 
 class FFloatProperty : public FProperty
@@ -166,6 +188,7 @@ public:
     const char* GetPropertyTypeName() const override { return "float"; }
     std::string GetValueAsString(const UObject* Container) const override;
     void        CopyCompleteValue (UObject* Dest, const UObject* Src) const override;
+    void        SerializeItem     (FArchive& Ar, UObject* Container) const override;
 };
 
 class FStrProperty : public FProperty
@@ -175,6 +198,7 @@ public:
     const char* GetPropertyTypeName() const override { return "string"; }
     std::string GetValueAsString(const UObject* Container) const override;
     void        CopyCompleteValue (UObject* Dest, const UObject* Src) const override;
+    void        SerializeItem     (FArchive& Ar, UObject* Container) const override;
 };
 
 class FObjectProperty : public FProperty
@@ -184,4 +208,5 @@ public:
     const char* GetPropertyTypeName() const override { return "Object*"; }
     std::string GetValueAsString(const UObject* Container) const override;
     void        CopyCompleteValue (UObject* Dest, const UObject* Src) const override;
+    void        SerializeItem     (FArchive& Ar, UObject* Container) const override;
 };

@@ -68,6 +68,7 @@
 #include <cstdint>
 
 class FProperty;   // Step 4：前置声明，避免循环 include
+class UFunction;   // Step 8：前置声明
 
 // ============================================================================
 //  UClass —— "类的描述对象"（类型即数据）
@@ -235,6 +236,21 @@ public:
     const std::vector<FProperty*>&    GetProperties() const { return Properties; }
 
     // ------------------------------------------------------------------
+    // Step 8: 函数元数据
+    //
+    //   和属性列表完全对称：
+    //     AddFunction     取得 UFunction* 所有权，UClass 析构时 delete
+    //     FindFunction    沿 SuperClass 链向上查找（函数可被继承）
+    //     GetFunctions    只返回本类自己声明的函数
+    //
+    //   对应 UE：UClass::FuncMap（TMap<FName, UFunction*>）
+    //   真版用哈希表加速查找；我们用线性 vector 保持简单。
+    // ------------------------------------------------------------------
+    void                               AddFunction(UFunction* Func);
+    UFunction*                         FindFunction(const std::string& InName) const;
+    const std::vector<UFunction*>&     GetFunctions() const { return Functions; }
+
+    // ------------------------------------------------------------------
     // Step 5: CDO API
     //
     //   GetDefaultObject(bCreateIfNeeded=true)
@@ -303,6 +319,7 @@ private:
     std::string             ClassName;
     UClass*                 SuperClass;   // nullptr 表示顶层（UObject 自己）
     std::vector<FProperty*> Properties;   // Step 4 新增；UClass 拥有这些指针
+    std::vector<UFunction*> Functions;    // Step 8 新增；UClass 拥有这些指针
 
     // Step 5 新增：CDO + ClassConstructor
     UObject*                ClassDefaultObject = nullptr;   // 懒构造，第一次 GetDefaultObject 时填

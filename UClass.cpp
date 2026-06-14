@@ -11,6 +11,7 @@
 #include "UObject.h"
 #include "UObjectArray.h"
 #include "FProperty.h"
+#include "UFunction.h"    // Step 8
 #include "GarbageCollection.h"
 
 #include <iostream>
@@ -195,10 +196,12 @@ UClass::~UClass()
         ClassDefaultObject = nullptr;
     }
     for (FProperty* P : Properties)
-    {
         delete P;
-    }
     Properties.clear();
+
+    for (UFunction* F : Functions)   // Step 8
+        delete F;
+    Functions.clear();
 }
 
 // ----------------------------------------------------------------------------
@@ -252,6 +255,28 @@ FProperty* UClass::FindProperty(const std::string& InName) const
         {
             if (P && P->GetName() == InName) return P;
         }
+    }
+    return nullptr;
+}
+
+// ============================================================================
+//  Step 8: 函数元数据
+// ============================================================================
+void UClass::AddFunction(UFunction* Func)
+{
+    if (!Func) return;
+    Functions.push_back(Func);
+    std::cout << "[UClass]  +Func      "
+              << ClassName << "::" << Func->GetName()
+              << "\n";
+}
+
+UFunction* UClass::FindFunction(const std::string& InName) const
+{
+    for (const UClass* Cur = this; Cur != nullptr; Cur = Cur->SuperClass)
+    {
+        for (UFunction* F : Cur->Functions)
+            if (F && F->GetName() == InName) return F;
     }
     return nullptr;
 }
@@ -313,7 +338,9 @@ UObject* UClass::CreateDefaultObject()
 // ============================================================================
 void UClass::AddReferencedObjects(FReferenceCollector& Collector)
 {
-    UObject::AddReferencedObjects(Collector);   // 基类先走（反射驱动，目前无字段）
+    UObject::AddReferencedObjects(Collector);
     if (SuperClass)         Collector.AddReference(SuperClass);
     if (ClassDefaultObject) Collector.AddReference(ClassDefaultObject);
+    for (UFunction* F : Functions)             // Step 8：UFunction 也是 UObject
+        if (F) Collector.AddReference(F);
 }

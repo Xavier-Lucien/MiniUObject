@@ -18,6 +18,8 @@
 
 #include "UObject.h"
 #include "UClass.h"
+#include "UObjectArray.h"     // Step 7：FObjectProperty 按名字解析引用
+#include "Serialization.h"    // Step 7：FArchive
 
 #include <sstream>
 
@@ -120,4 +122,62 @@ void FObjectProperty::CopyCompleteValue(UObject* Dest, const UObject* Src) const
     // 字段类型是 UObject*，所以拿到的是 UObject** —— 直接覆盖指针。
     *ContainerPtrToValuePtr<UObject*>(Dest)
         = *ContainerPtrToValuePtr<UObject*>(Src);
+}
+
+// ============================================================================
+//  Step 7: SerializeItem —— 反射驱动序列化
+// ----------------------------------------------------------------------------
+//  定长 / 变长值类型直接 Ar << 字段引用，方向（存/读）由 Archive 自己决定。
+// ============================================================================
+void FIntProperty::SerializeItem(FArchive& Ar, UObject* Container) const
+{
+    Ar << *ContainerPtrToValuePtr<int32_t>(Container);
+}
+
+void FFloatProperty::SerializeItem(FArchive& Ar, UObject* Container) const
+{
+    Ar << *ContainerPtrToValuePtr<float>(Container);
+}
+
+void FStrProperty::SerializeItem(FArchive& Ar, UObject* Container) const
+{
+    Ar << *ContainerPtrToValuePtr<std::string>(Container);
+}
+
+// ----------------------------------------------------------------------------
+// FObjectProperty —— 对象引用的序列化是【整个序列化系统里最难的一块】
+//
+//   为什么不能直接存指针？
+//     UObject* 是内存地址。存盘后进程退出，下次启动这块地址早被别的东西占了。
+//     所以序列化【绝不能存裸地址】，必须存一个【跨进程稳定的身份】，读回来时
+//     再用这个身份去【解析（resolve）】成当前进程里的真实指针。
+//
+//   UE 真版怎么做？
+//     用 FPackageIndex —— 一个指向当前包 import/export 表的索引。export 表记录
+//     "本包内定义的对象"，import 表记录"引用的外部对象的路径名"。序列化对象引用
+//     时存这个索引；加载时 LinkerLoad 按索引查表，必要时连带加载被引用的包。
+//
+//   我们的极简版：
+//     存 → 被引用对象的【名字字符串】（nullptr 存空串）
+//     读 → 按名字回 GUObjectArray 查找，解析成当前进程的指针
+//     这抓住了"引用按稳定身份存、按表解析读"的核心，省掉了包 / Linker 机制。
+//     ⚠️ 简化代价：名字不保证唯一（同名取第一个）；真版用全路径名 + 包隔离。
+// ----------------------------------------------------------------------------
+void FObjectProperty::SerializeItem(FArchive& Ar, UObject* Container) const
+{
+    UObject** PPtr = ContainerPtrToValuePtr<UObject*>(Container);
+
+    if (Ar.IsSaving())
+    {
+        std::string RefName = (*PPtr) ? (*PPtr)->GetName() : std::string();
+        Ar << RefName;
+    }
+    else
+    {
+        std::string RefName;
+        Ar << RefName;
+        *PPtr = RefName.empty()
+                    ? nullptr
+                    : GUObjectArray.FindObjectByName(RefName);
+    }
 }

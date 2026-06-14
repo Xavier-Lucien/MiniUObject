@@ -89,6 +89,23 @@ int32_t FUObjectArray::GetNumLiveObjects() const
 }
 
 // ----------------------------------------------------------------------------
+// FindObjectByName（Step 7）—— 反序列化时把"对象名字"解析回指针
+//   线性扫描就够（学习项目对象数极少）。真版用名字哈希表 + 包隔离做到 O(1)。
+//   需要 GetName()，所以依赖下面 #include "UObject.h"（文件顶部已 include）。
+// ----------------------------------------------------------------------------
+UObject* FUObjectArray::FindObjectByName(const std::string& Name) const
+{
+    for (const auto& Item : Objects)
+    {
+        if (Item.Object && Item.Object->GetName() == Name)
+        {
+            return Item.Object;
+        }
+    }
+    return nullptr;
+}
+
+// ----------------------------------------------------------------------------
 // 调试：打印所有活着的对象
 //   注意 #include <UObject.h> + <UClass.h> 才能调 GetClass()/GetClassName()
 // ----------------------------------------------------------------------------

@@ -27,6 +27,8 @@
 #include <cstdint>
 
 class UClass;
+class FArchive;    // Step 7：序列化通道
+class UFunction;   // Step 8：函数反射
 
 // ============================================================================
 //  EObjectFlags —— UObject 实例上的位标记
@@ -168,6 +170,45 @@ public:
     //           FGCObject::AddReferencedObjects（非 UObject 的 GC 根）
     // ------------------------------------------------------------------
     virtual void AddReferencedObjects(class FReferenceCollector& Collector);
+
+    // ------------------------------------------------------------------
+    // Serialize（Step 7 新增）—— 反射驱动的存档 / 读档入口
+    //
+    //   默认实现：沿 UClass 继承链（super-first 顺序）遍历所有 FProperty，
+    //   对每个调 P->SerializeItem(Ar, this)。因为 FArchive 的 << 是方向对称的，
+    //   这一个函数同时是"存"和"读"——Ar 是 Writer 就写出，是 Reader 就读入。
+    //
+    //   派生类一般不用 override：只要字段已注册反射，存读就自动覆盖。
+    //   需要额外存"非 UPROPERTY 状态"时才 override，并在末尾调
+    //   Super::Serialize(Ar)（和 UE 真版约定一致）。
+    //
+    //   对应 UE：Object.h  virtual void Serialize(FArchive& Ar);
+    //          Obj.cpp   UObject::Serialize → SerializeScriptProperties
+    //                    （遍历 PropertyLink 调 SerializeBin / SerializeItem）
+    // ------------------------------------------------------------------
+    virtual void Serialize(FArchive& Ar);
+
+    // ------------------------------------------------------------------
+    // ProcessEvent（Step 8 新增）—— C++/蓝图交互的统一调用入口
+    //
+    //   使用方式：
+    //     struct FMyParms { int32_t Damage = 0; };
+    //     FMyParms P{ 30 };
+    //     Obj->ProcessEvent(Obj->FindFunction("TakeDamage"), &P);
+    //
+    //   内部直接委托给 Function->Invoke(this, Parms)，让 UFunction 自己
+    //   决定走 ScriptImpl 还是 NativeImpl。
+    //   对应 UE：ScriptCore.cpp  UObject::ProcessEvent(UFunction*, void*)
+    // ------------------------------------------------------------------
+    void ProcessEvent(UFunction* Function, void* Parms);
+
+    // ------------------------------------------------------------------
+    // FindFunction（Step 8 新增）—— 按名字在继承链上查找 UFunction
+    //
+    //   委托给 ClassPrivate->FindFunction(name)，后者沿 SuperClass 链向上找。
+    //   对应 UE：UObject::FindFunction / FindFunctionChecked
+    // ------------------------------------------------------------------
+    UFunction* FindFunction(const std::string& FuncName) const;
 
     virtual void DumpObject() const;
 

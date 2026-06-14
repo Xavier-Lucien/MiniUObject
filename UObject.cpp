@@ -17,8 +17,11 @@
 #include "UClass.h"
 #include "UObjectArray.h"
 #include "FProperty.h"
+#include "Serialization.h"   // Step 7：FArchive
+#include "UFunction.h"        // Step 8：ProcessEvent
 
 #include <iostream>
+#include <vector>
 
 // ----------------------------------------------------------------------------
 // UObject::StaticClass()
@@ -240,6 +243,70 @@ void UObject::AddReferencedObjects(FReferenceCollector& Collector)
             }
         }
     }
+}
+
+// ----------------------------------------------------------------------------
+// Serialize —— Step 7 新增：反射驱动的存档 / 读档
+//
+//   遍历顺序和 CDO 默认值传播（CopyDefaultsFromCDO）、GC 引用追踪一脉相承：
+//   沿 ClassPrivate 继承链 super-first 遍历每层 FProperty，逐个 SerializeItem。
+//
+//   ★ 关键：存和读复用这一段【完全相同】的代码。顺序由这里的遍历固定下来，
+//     Writer 按这个顺序写字节，Reader 按同一顺序读字节，天然对齐。
+// ----------------------------------------------------------------------------
+void UObject::Serialize(FArchive& Ar)
+{
+    std::vector<const UClass*> Chain;
+    for (const UClass* C = ClassPrivate; C != nullptr; C = C->GetSuperClass())
+    {
+        Chain.push_back(C);
+    }
+    for (auto It = Chain.rbegin(); It != Chain.rend(); ++It)
+    {
+        for (FProperty* P : (*It)->GetProperties())
+        {
+            if (!P) continue;
+            P->SerializeItem(Ar, this);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// ProcessEvent —— Step 8 新增：统一函数调用入口
+//
+//   找到 Function 后直接委托 Invoke，让 UFunction 自己决定
+//   走 ScriptImpl（蓝图覆盖）还是 NativeImpl（C++ 实现）。
+//   调用方只需要准备 Parms 块，不需要关心实现在哪里。
+//
+//   对应 UE：ScriptCore.cpp  UObject::ProcessEvent(UFunction*, void*)
+//   真版还要处理：RF_ClassDefaultObject 上的调用保护、递归深度检测、
+//   EditorOnly 日志、蓝图 VM 调度（ByteCode 执行）等；这里只保留分派核心。
+// ----------------------------------------------------------------------------
+void UObject::ProcessEvent(UFunction* Function, void* Parms)
+{
+    if (!Function)
+    {
+        std::cout << "[ProcessEvent] WARNING: null UFunction on "
+                  << NamePrivate << "\n";
+        return;
+    }
+    const char* ImplLabel =
+        Function->HasScriptImpl() ? "[Script]" :
+        Function->HasNativeImpl() ? "[Native]" :
+        "[No Impl]";
+    std::cout << "[ProcessEvent] " << NamePrivate
+              << " -> " << Function->GetName()
+              << "  " << ImplLabel << "\n";
+    Function->Invoke(this, Parms);
+}
+
+// ----------------------------------------------------------------------------
+// FindFunction —— Step 8 新增：按名字在继承链上查找 UFunction
+// ----------------------------------------------------------------------------
+UFunction* UObject::FindFunction(const std::string& FuncName) const
+{
+    if (!ClassPrivate) return nullptr;
+    return ClassPrivate->FindFunction(FuncName);
 }
 
 // ----------------------------------------------------------------------------
