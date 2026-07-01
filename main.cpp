@@ -455,7 +455,9 @@ int main()
 
     Hero1->Target = Enemy1;    // Hero1 引用 Enemy1
     Hero2->Target = Hero1;     // Hero2 引用 Hero1（链式：Hero2 -> Hero1 -> Enemy1）
-    // Loner 不被任何人引用
+    // Loner 不被任何人引用（故意留成孤儿，演示 GC 回收）——它只经 GUObjectArray
+    // 被追踪，C++ 局部变量本身用不到，(void) 一下避免 -Wunused-variable。
+    (void)Loner;
 
     std::cout << "\nObject graph:\n"
               << "  Hero2 -> Hero1 -> Enemy1\n"

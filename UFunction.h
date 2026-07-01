@@ -98,7 +98,7 @@ using FFunctionBody = std::function<void(UObject* Context, void* Parms)>;
 // ============================================================================
 //  UFunction —— 函数描述器
 // ============================================================================
-class UFunction : public UObject
+class COREUOBJECT_API UFunction : public UObject
 {
 public:
     // ------------------------------------------------------------------

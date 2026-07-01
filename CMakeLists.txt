@@ -37,45 +37,75 @@ endif()
 # 注意：CONFIGURE_DEPENDS 让 CMake 在你新增/删除文件时自动重新 glob，
 #       不用每次都重跑 cmake configure（CMake 3.12+）。
 # ----------------------------------------------------------------------------
-file(GLOB MINIUOBJECT_SOURCES CONFIGURE_DEPENDS
+file(GLOB ALL_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/*.cpp"
     "${CMAKE_SOURCE_DIR}/*.h"
 )
 
-# 调试用：configure 时打印当前收集到的源文件，让你看到哪些文件被纳入
-message(STATUS "MiniUObject sources:")
-foreach(src ${MINIUOBJECT_SOURCES})
+# ----------------------------------------------------------------------------
+# Step 10：分模块 —— CoreUObject（引擎，DLL） + Game（main.exe）
+#
+#   CoreUObject 模块  = 除 main.cpp 外的所有源文件（UObject/UClass/FProperty/
+#                       UFunction/GC/序列化/GUObjectArray ...），编成动态库。
+#   Game 模块         = main.cpp（AActor / AMyCharacter / main），编成可执行文件，
+#                       链接 CoreUObject.dll。
+#
+#   这正是 UE 的模块结构：CoreUObject 是引擎基础模块，用户的 Game 模块依赖它。
+# ----------------------------------------------------------------------------
+set(CORE_SOURCES ${ALL_SOURCES})
+list(REMOVE_ITEM CORE_SOURCES "${CMAKE_SOURCE_DIR}/main.cpp")
+
+message(STATUS "CoreUObject module sources:")
+foreach(src ${CORE_SOURCES})
     message(STATUS "  - ${src}")
 endforeach()
 
 # ----------------------------------------------------------------------------
-# 目标：可执行文件 main(.exe)
+# 目标 1：CoreUObject 动态库（.dll / .so）
+#
+#   ★ COREUOBJECT_EXPORTS：只给这个目标定义 —— 让 CoreUObjectAPI.h 里的
+#     COREUOBJECT_API 展开成 dllexport（"我在造这个 dll，导出符号"）。
+#     main 目标不定义它，于是同一个头里 COREUOBJECT_API 变 dllimport。
+#     一个头、一个开关、两种身份 —— 这就是 XXX_API 宏的运作方式。
+#
+#   WINDOWS_EXPORT_ALL_SYMBOLS 我们【不开】：因为已经用 COREUOBJECT_API 精确
+#   标注了要导出的符号（这才是 UE 的做法：显式导出，而非一股脑全导）。
 # ----------------------------------------------------------------------------
-add_executable(main ${MINIUOBJECT_SOURCES})
-
-# 让头文件能被同目录其它文件 #include "..."
-target_include_directories(main PRIVATE "${CMAKE_SOURCE_DIR}")
+add_library(CoreUObject SHARED ${CORE_SOURCES})
+target_include_directories(CoreUObject PUBLIC "${CMAKE_SOURCE_DIR}")
+target_compile_definitions(CoreUObject PRIVATE COREUOBJECT_EXPORTS)
 
 # ----------------------------------------------------------------------------
-# 严格警告 —— 学习项目尽早暴露隐式 bug
+# 目标 2：Game 可执行文件 main(.exe) —— 只有 main.cpp，链接 CoreUObject
+# ----------------------------------------------------------------------------
+add_executable(main "${CMAKE_SOURCE_DIR}/main.cpp")
+target_link_libraries(main PRIVATE CoreUObject)
+
+# ----------------------------------------------------------------------------
+# 严格警告 —— 学习项目尽早暴露隐式 bug（两个目标都要）
 # ----------------------------------------------------------------------------
 if(MSVC)
-    target_compile_options(main PRIVATE /W4 /utf-8)
+    target_compile_options(CoreUObject PRIVATE /W4 /utf-8)
+    target_compile_options(main        PRIVATE /W4 /utf-8)
 else()
-    target_compile_options(main PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(CoreUObject PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(main        PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 # ----------------------------------------------------------------------------
-# 让 main.exe 直接生成在源码目录里 —— 这样 PowerShell 还能 .\main.exe
-# （否则默认生成在 build/ 目录，路径会变）
+# 让 main.exe 和 CoreUObject.dll 都生成在源码目录里
+#   —— 这样 PowerShell 还能 .\main.exe，且 exe 运行时能在【同目录】找到 dll
+#      （Windows 的 dll 搜索路径首先看 exe 所在目录）。
 # ----------------------------------------------------------------------------
-set_target_properties(main PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY                "${CMAKE_SOURCE_DIR}"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG          "${CMAKE_SOURCE_DIR}"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE        "${CMAKE_SOURCE_DIR}"
-    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_SOURCE_DIR}"
-    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL     "${CMAKE_SOURCE_DIR}"
-)
+foreach(tgt CoreUObject main)
+    set_target_properties(${tgt} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY                "${CMAKE_SOURCE_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG          "${CMAKE_SOURCE_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE        "${CMAKE_SOURCE_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_SOURCE_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL     "${CMAKE_SOURCE_DIR}"
+    )
+endforeach()
 
 # ----------------------------------------------------------------------------
 # 友好提示

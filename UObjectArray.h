@@ -29,6 +29,8 @@
 #include <cstdint>
 #include <string>
 
+#include "CoreUObjectAPI.h"   // Step 10：COREUOBJECT_API
+
 class UObject;
 
 // ----------------------------------------------------------------------------
@@ -44,7 +46,7 @@ struct FUObjectItem
 // ----------------------------------------------------------------------------
 // FUObjectArray —— 全局对象表
 // ----------------------------------------------------------------------------
-class FUObjectArray
+class COREUOBJECT_API FUObjectArray
 {
 public:
     // ------------------------------------------------------------------
@@ -94,5 +96,10 @@ private:
 // ----------------------------------------------------------------------------
 // 全局单例 —— 名字故意和 UE 保持一致
 //   UE 里这是 extern，定义在 .cpp。我们也照做。
+//
+//   Step 10：★ 必须加 COREUOBJECT_API ★
+//   这是全进程唯一的对象总表。若不导出，exe 侧会拿到自己的一份空表，
+//   dll 造的对象和 exe 造的对象进两张不同的表，GC / 序列化全乱。
+//   （见 CoreUObjectAPI.h 铁律 [1]。）
 // ----------------------------------------------------------------------------
-extern FUObjectArray GUObjectArray;
+extern COREUOBJECT_API FUObjectArray GUObjectArray;

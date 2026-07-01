@@ -52,13 +52,15 @@
 #include <vector>
 #include <string>
 
+#include "CoreUObjectAPI.h"   // Step 10：COREUOBJECT_API
+
 // ----------------------------------------------------------------------------
 // FArchive —— 序列化抽象基类
 //
 //   对应 UE：Archive.h 里的 class FArchive。UE 真版有上百个虚函数和状态位，
 //   我们只取最本质的：方向标志 + 字节原语 + 三个 operator<< 积木。
 // ----------------------------------------------------------------------------
-class FArchive
+class COREUOBJECT_API FArchive
 {
 public:
     virtual ~FArchive() = default;
@@ -96,7 +98,7 @@ protected:
 //   对应 UE：MemoryWriter.h  class FMemoryWriter : public FMemoryArchive
 //   真版写进 TArray<uint8>&，我们写进自己持有的 std::vector<uint8_t>。
 // ----------------------------------------------------------------------------
-class FMemoryWriter : public FArchive
+class COREUOBJECT_API FMemoryWriter : public FArchive
 {
 public:
     FMemoryWriter() { bIsLoading = false; }
@@ -115,7 +117,7 @@ private:
 //   对应 UE：MemoryReader.h  class FMemoryReader : public FMemoryArchive
 //   持有 buffer 的 const 引用 + 一个游标 Pos，每次 Serialize 前进游标。
 // ----------------------------------------------------------------------------
-class FMemoryReader : public FArchive
+class COREUOBJECT_API FMemoryReader : public FArchive
 {
 public:
     explicit FMemoryReader(const std::vector<uint8_t>& InBytes)

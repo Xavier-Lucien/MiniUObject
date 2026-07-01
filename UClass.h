@@ -142,7 +142,7 @@ class UFunction;   // Step 8：前置声明
 //  ↑ 这就是 UE Z_Construct_UClass_UObject / Z_Construct_UClass_UClass 的
 //    极简等价物。
 // ============================================================================
-class UClass : public UObject
+class COREUOBJECT_API UClass : public UObject
 {
 public:
     // ------------------------------------------------------------------

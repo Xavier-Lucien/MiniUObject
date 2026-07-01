@@ -68,13 +68,15 @@
 #include <string>
 #include <cstdint>
 
+#include "CoreUObjectAPI.h"   // Step 10：COREUOBJECT_API
+
 class UObject;
 class FArchive;   // Step 7：前置声明，序列化通道用
 
 // ----------------------------------------------------------------------------
 // FProperty —— 字段描述器基类
 // ----------------------------------------------------------------------------
-class FProperty
+class COREUOBJECT_API FProperty
 {
 public:
     FProperty(const std::string& InName, size_t InOffset)
@@ -171,7 +173,7 @@ protected:
 //
 //   注意 using FProperty::FProperty 把基类构造函数继承下来，省去重复样板。
 // ----------------------------------------------------------------------------
-class FIntProperty : public FProperty
+class COREUOBJECT_API FIntProperty : public FProperty
 {
 public:
     using FProperty::FProperty;
@@ -181,7 +183,7 @@ public:
     void        SerializeItem     (FArchive& Ar, UObject* Container) const override;
 };
 
-class FFloatProperty : public FProperty
+class COREUOBJECT_API FFloatProperty : public FProperty
 {
 public:
     using FProperty::FProperty;
@@ -191,7 +193,7 @@ public:
     void        SerializeItem     (FArchive& Ar, UObject* Container) const override;
 };
 
-class FStrProperty : public FProperty
+class COREUOBJECT_API FStrProperty : public FProperty
 {
 public:
     using FProperty::FProperty;
@@ -201,7 +203,7 @@ public:
     void        SerializeItem     (FArchive& Ar, UObject* Container) const override;
 };
 
-class FObjectProperty : public FProperty
+class COREUOBJECT_API FObjectProperty : public FProperty
 {
 public:
     using FProperty::FProperty;

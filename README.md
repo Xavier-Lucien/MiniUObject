@@ -16,6 +16,7 @@
 | 7 ✓ | 反射驱动序列化（FArchive）| 怎么把对象存到磁盘 / 网络？ |
 | 8 ✓ | UFunction + ProcessEvent | C++ 和蓝图怎么互相调用？ |
 | 9 ✓ | UCLASS / GENERATED_BODY 宏包装 | 样板能不能用宏消掉？宏做不到的那一半靠谁？ |
+| 10 ✓ | 模块化 + XXX_API 跨 DLL 导出 | 引擎和游戏怎么拆成两个模块？符号怎么跨 DLL？ |
 
 **核心原则**：先把 UObject 的 5 个核心机制（UClass、GUObjectArray、FProperty、GC、序列化）用最朴素的方式做出来 —— 不引入任何宏。所有派生类都手写 `StaticClass()`、手写属性注册。**看清裸机制之后（Step 1–8），Step 9 才回头加宏 —— 这样才真正理解"宏在帮我做什么、又有哪一半它做不到"。**
 
@@ -71,6 +72,37 @@ END_CLASS()
 **这一步最重要的认知**：宏只能消除**声明/定义样板**；「枚举一个类有哪些字段」预处理器办不到 —— 真 UE 靠 **UnrealHeaderTool（UHT）** 这个独立代码生成器扫描 `UPROPERTY` 标记生成注册代码。我们没有 UHT，所以把「UHT 本该生成的注册代码」半自动地手写在 `BEGIN_CLASS` 块里。看清这条边界，才算真正读懂了「UCLASS 宏 + UHT」这套组合各自负责哪一半。函数注册（`UFunction` + 实现体 lambda）故意保持手写，因为那是业务逻辑而非样板 —— 宏不该也无法代劳。
 
 **为什么不一开始就上宏？** 宏只是"使用便利性"的糖衣，不是 UObject 系统的本质。先看清裸机制，再回头加宏，才会真的理解"宏在帮我做什么"。
+
+### Step 10：模块化 + `XXX_API` 跨 DLL 导出
+
+把项目拆成【两个模块】，正好对应 UE 的模块结构：
+
+| 模块 | 内容 | 编译产物 |
+|------|------|---------|
+| **CoreUObject**（引擎基础模块） | `UObject`/`UClass`/`FProperty`/`UFunction`/GC/序列化/`GUObjectArray` … | `libCoreUObject.dll` |
+| **Game**（用户模块） | `main.cpp`：`AActor` / `AMyCharacter` / `main` | `main.exe`（链接 dll） |
+
+核心是 `CoreUObjectAPI.h` 里的 `COREUOBJECT_API` 宏（= UE 的 `COREUOBJECT_API` / `<Module>_API`）：
+
+```cpp
+#if defined(_WIN32)
+#  ifdef COREUOBJECT_EXPORTS
+#    define COREUOBJECT_API __declspec(dllexport)   // 编译 dll 自身：导出
+#  else
+#    define COREUOBJECT_API __declspec(dllimport)   // 使用 dll：导入
+#  endif
+#endif
+```
+
+CMake 只给 `CoreUObject` 目标定义 `COREUOBJECT_EXPORTS`，于是同一个头文件在 dll 侧展开成 `dllexport`、在 exe 侧展开成 `dllimport` —— **一个头、一个开关、两种身份**，这就是 `XXX_API` 宏的全部。
+
+**三个必须讲清的跨 DLL 铁律**（详见 `CoreUObjectAPI.h` 注释）：
+
+1. **全局变量 `GUObjectArray` 必须导出**。它是全进程唯一的对象总表；不导出的话 exe 会拿到自己的一份空表，dll 造的对象和 exe 造的对象进两张不同的表，GC/序列化全乱。运行时 exe 侧 `DumpAllObjects()` 能打印出 dll 内部创建的 UClass/CDO + exe 侧创建的实例，全在同一张表里 —— 这就是导出成功的铁证。
+2. **magic static 跨 DLL 仍是单例，但"住在哪个模块"看函数定义在哪**。`UObject::StaticClass()`（定义在 dll）的 UClass 活在 dll；`AMyCharacter::StaticClass()`（定义在 exe）的 UClass 活在 exe；两者都往同一个 `GUObjectArray` 登记。正因如此，模板/inline（`NewObject<T>`/`TObjectPtr<T>`）**不导出**——它们要在使用方就地实例化。
+3. **ABI 必须一致**：dll 与 exe 必须同一套编译器/运行时/编译选项（`UObject` 有虚函数、类里有 STL 成员，跨边界都依赖统一 ABI）。这正是 UE 强制"整个项目一个工具链"的原因。
+
+> 注：游戏模块的 `AActor`/`AMyCharacter` 是最上层，无需导出，所以 `GENERATED_BODY` 不带 API 宏；真 UE 里 `GENERATED_BODY` 会带 `<Module>_API`，因为引擎其它模块可能引用这些类。
 
 ## 编译运行
 
@@ -129,6 +161,7 @@ cmd /c "main.exe & pause"                  # 用 cmd 跑，渲染最稳
 | Step 7 | `Public/Serialization/Archive.h`（`FArchive` / `ArIsLoading` / `ArIsSaving` / `operator<<`）`Public/Serialization/MemoryWriter.h` `Public/Serialization/MemoryReader.h` `Private/UObject/Obj.cpp::Serialize`（`UObject::Serialize` → `SerializeScriptProperties`）`Private/UObject/UnrealType.cpp`（`FProperty::SerializeItem`）|
 | Step 8 | `Public/UObject/Class.h`（`UFunction`）`Private/UObject/ScriptCore.cpp`（`UObject::ProcessEvent` / `UFunction::Invoke`）|
 | Step 9 | `Public/UObject/ObjectMacros.h`（`UCLASS` `UPROPERTY` `UFUNCTION` `GENERATED_BODY` `DECLARE_CLASS` `IMPLEMENT_CLASS`）UnrealHeaderTool 生成的 `XXX.generated.cpp`（`Z_Construct_UClass_XXX`）|
+| Step 10 | `Runtime/Core/Public/Windows/WindowsPlatform.h`（`DLLEXPORT`/`DLLIMPORT`）各模块的 `<Module>_API` 宏（由 UnrealBuildTool 依据"正在编译哪个模块"自动定义）`*.Build.cs`（模块依赖声明）|
 
 ## ⚠️ 与真实 UE 的已知差异（会在后续 Step 修复）
 

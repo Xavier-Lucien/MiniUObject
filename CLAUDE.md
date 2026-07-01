@@ -13,6 +13,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 CMake 自动发现源文件（`file(GLOB ... CONFIGURE_DEPENDS)`），**新增/删除 `.cpp`/`.h` 不用改任何脚本**。
 
+Step 10 起分成**两个 target**（对应 UE 模块）：`CoreUObject`（SHARED → `libCoreUObject.dll`，收集除 `main.cpp` 外的所有源文件）+ `main`（EXE，只有 `main.cpp`，链接 dll）。dll 和 exe 都输出到源码根目录（exe 运行时在同目录找到 dll）。跨 dll 导出靠 `CoreUObjectAPI.h` 的 `COREUOBJECT_API` 宏 + 只给 `CoreUObject` 目标定义的 `COREUOBJECT_EXPORTS`。
+
 ```powershell
 # 第一次：生成构建脚本（仅首次或换生成器时需要）
 cmake -S . -B build -G "MinGW Makefiles"   # 本仓库默认 MinGW；也可用 "Visual Studio 17 2022" 或 Ninja
@@ -68,6 +70,8 @@ Step 9 引入 `ObjectMacros.h`（UCLASS / GENERATED_BODY 宏包装）后，`main
 - **关键边界**：宏只消除声明/定义样板；「枚举字段」预处理器办不到，真 UE 靠 UnrealHeaderTool 生成注册代码，我们没有 UHT 所以 `BEGIN_CLASS` 块是半自动手写。修改宏时务必保持 `ObjectMacros.h` 里讲清这条边界的注释密度。
 
 > 注：UClass / UObject 自身**不用宏**（它们要手写 `FReflectionBootstrap` 解决鸡生蛋），宏只用于普通用户派生类。
+
+> Step 10 模块化后：给 CoreUObject 模块**新增**跨 dll 使用的类/全局变量/自由函数时，记得加 `COREUOBJECT_API`（类写 `class COREUOBJECT_API X`，全局变量 `extern COREUOBJECT_API`，自由函数在返回类型后加）。模板 / inline（`NewObject<T>` / `TObjectPtr<T>` / `MakeDefaultClassConstructor<T>`）**不要**加——它们在使用方就地实例化。游戏模块（`main.cpp`）的类是最上层，无需导出。
 
 ## 对照真实引擎源码
 

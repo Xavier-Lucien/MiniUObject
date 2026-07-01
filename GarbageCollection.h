@@ -38,6 +38,8 @@
 #include <vector>
 #include <cstdint>
 
+#include "CoreUObjectAPI.h"   // Step 10：COREUOBJECT_API
+
 class UObject;
 
 // ============================================================================
@@ -49,7 +51,7 @@ class UObject;
 //  对象通过 AddReference 把自己持有的 UObject* 交给收集器。
 //  收集器内部把这些对象标记为"可达"并加入待处理队列。
 // ============================================================================
-class FReferenceCollector
+class COREUOBJECT_API FReferenceCollector
 {
 public:
     void AddReference(UObject* Obj);
@@ -70,4 +72,4 @@ private:
 //  我们的极简版不接受参数，直接做一轮完整 Mark & Sweep。
 //  返回被回收的对象数量（方便日志 / 测试验证）。
 // ============================================================================
-int32_t CollectGarbage();
+int32_t COREUOBJECT_API CollectGarbage();

@@ -26,6 +26,8 @@
 #include <string>
 #include <cstdint>
 
+#include "CoreUObjectAPI.h"   // Step 10：COREUOBJECT_API 导入/导出宏
+
 class UClass;
 class FArchive;    // Step 7：序列化通道
 class UFunction;   // Step 8：函数反射
@@ -75,7 +77,7 @@ enum EObjectFlags : uint32_t
 //  详细机制见 UObject.cpp::StaticClass() 和 main.cpp 中的 ASCII 内存图。
 // ============================================================================
 
-class UObject
+class COREUOBJECT_API UObject
 {
 public:
     // ------------------------------------------------------------------
