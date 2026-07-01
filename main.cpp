@@ -41,6 +41,7 @@
 #include "TObjectPtr.h"
 #include "Serialization.h"
 #include "UFunction.h"    // Step 8
+#include "ObjectMacros.h" // Step 9：UCLASS / GENERATED_BODY 宏包装
 
 #include <iostream>
 #include <iomanip>
@@ -51,123 +52,129 @@
 #endif
 
 // ============================================================================
-//  派生类定义（同 Step 5，只保留必要部分）
+//  派生类定义（Step 9：改用 UCLASS / GENERATED_BODY 宏）
+// ----------------------------------------------------------------------------
+//  对照一下"手写时代"这个 AActor 长什么样（Step 6 版本）：
+//
+//      class AActor : public UObject
+//      {
+//      public:
+//          static UClass* StaticClass()
+//          {
+//              static UClass Instance("Actor", UObject::StaticClass(),
+//                                     &MakeDefaultClassConstructor<AActor>);
+//              return &Instance;
+//          }
+//          AActor(const std::string& InName = "Actor")
+//              : UObject(InName, StaticClass()) {}
+//          AActor(const std::string& InName, UClass* InClass, EObjectFlags InFlags)
+//              : UObject(InName, InClass, InFlags) {}
+//      };
+//
+//  现在 GENERATED_BODY 一行把上面那 10 行样板全吃掉了。AActor 没有字段，所以
+//  类体除了宏什么都不用写。UCLASS() 是空标记宏（真 UE 里给 UHT 扫描用）。
 // ============================================================================
+UCLASS()
 class AActor : public UObject
 {
-public:
-    static UClass* StaticClass()
-    {
-        static UClass Instance("Actor",
-                               UObject::StaticClass(),
-                               &MakeDefaultClassConstructor<AActor>);
-        return &Instance;
-    }
-    AActor(const std::string& InName = "Actor")
-        : UObject(InName, StaticClass())
-    {}
-    AActor(const std::string& InName, UClass* InClass, EObjectFlags InFlags)
-        : UObject(InName, InClass, InFlags)
-    {}
+    GENERATED_BODY(AActor, UObject)
 };
 
+UCLASS()
 class AMyCharacter : public AActor
 {
+    GENERATED_BODY(AMyCharacter, AActor)
+
 public:
-    int32_t     Health      = 100;
-    float       Speed       = 5.5f;
-    std::string DisplayName = "<unnamed>";
+    // UPROPERTY() 是空标记宏 —— 在真 UE 里它只是给 UHT 扫描的锚点，不产生代码。
+    // 字段值仍然是普通 C++ 成员，内存布局和不写反射时一模一样。真正的"注册"
+    // 发生在文件末尾的 BEGIN_CLASS(...) 块里（对应 UHT 生成的 .generated.cpp）。
+    UPROPERTY() int32_t     Health      = 100;
+    UPROPERTY() float       Speed       = 5.5f;
+    UPROPERTY() std::string DisplayName = "<unnamed>";
 
-    // ★ Step 6 进阶：Target 从裸 UObject* 升级为 TObjectPtr<AMyCharacter>
-    //   - 类型更严格：只能装 AMyCharacter*（或其派生类）
-    //   - 内存布局等价裸指针：sizeof 不变、offsetof 仍然能拿到字段位置
-    //   - 反射 / GC 不用动：FObjectProperty 通过 reinterpret_cast<UObject**>
-    //     在字段偏移上读 8 字节 —— 此处恰好就是个 AMyCharacter*，
-    //     单继承下 AMyCharacter* 和 UObject* 数值相等，引用追踪照样工作
-    TObjectPtr<AMyCharacter> Target = nullptr;
-
-    static UClass* StaticClass()
-    {
-        static UClass Instance("MyCharacter",
-                               AActor::StaticClass(),
-                               &MakeDefaultClassConstructor<AMyCharacter>);
-
-        static bool bInited = [&]() -> bool
-        {
-            // ── 字段反射（Step 4）──────────────────────────────────────
-            Instance.AddProperty(new FIntProperty   ("Health",
-                offsetof(AMyCharacter, Health)));
-            Instance.AddProperty(new FFloatProperty ("Speed",
-                offsetof(AMyCharacter, Speed)));
-            Instance.AddProperty(new FStrProperty   ("DisplayName",
-                offsetof(AMyCharacter, DisplayName)));
-            Instance.AddProperty(new FObjectProperty("Target",
-                offsetof(AMyCharacter, Target)));
-
-            // ── 函数反射（Step 8）──────────────────────────────────────
-            // 场景 A: BlueprintCallable —— C++ 实现，蓝图可调用
-            // Parms 布局：struct { int32_t Damage; float Multiplier; }
-            {
-                auto* F = new UFunction("TakeDamage", FUNC_BlueprintCallable);
-                // 参数描述：偏移相对于 Parms 块首地址
-                F->AddParam(new FIntProperty  ("Damage",     0));
-                F->AddParam(new FFloatProperty("Multiplier", sizeof(int32_t)));
-                F->BindNative([](UObject* Ctx, void* Parms) {
-                    auto*   Self = static_cast<AMyCharacter*>(Ctx);
-                    auto*   P    = static_cast<uint8_t*>(Parms);
-                    int32_t Dmg  = *reinterpret_cast<int32_t*>(P);
-                    float   Mul  = *reinterpret_cast<float*>  (P + sizeof(int32_t));
-                    int32_t Real = static_cast<int32_t>(Dmg * Mul);
-                    Self->Health -= Real;
-                    std::cout << "  [TakeDamage] " << Self->GetName()
-                              << "  damage=" << Dmg
-                              << " * " << Mul << " = " << Real
-                              << "  -> Health=" << Self->Health << "\n";
-                });
-                Instance.AddFunction(F);
-            }
-
-            // 场景 B: BlueprintImplementableEvent —— C++ 声明，蓝图实现
-            // 无参数，无 NativeImpl（只有蓝图绑了才能调）
-            {
-                auto* F = new UFunction("OnDeath", FUNC_BlueprintImplementableEvent);
-                // 故意不 BindNative —— 演示"未实现"时的警告
-                Instance.AddFunction(F);
-            }
-
-            // 场景 C: BlueprintNativeEvent —— C++ 有默认实现，蓝图可覆盖
-            // Parms 布局：struct { float ImpulseStrength; }
-            {
-                auto* F = new UFunction("OnHit", FUNC_BlueprintNativeEvent);
-                F->AddParam(new FFloatProperty("ImpulseStrength", 0));
-                F->BindNative([](UObject* Ctx, void* Parms) {
-                    auto* Self     = static_cast<AMyCharacter*>(Ctx);
-                    float Impulse  = *static_cast<float*>(Parms);
-                    std::cout << "  [OnHit C++ default] " << Self->GetName()
-                              << "  impulse=" << Impulse << "\n";
-                });
-                Instance.AddFunction(F);
-            }
-
-            return true;
-        }();
-        (void)bInited;
-
-        return &Instance;
-    }
-
-    AMyCharacter(const std::string& InName = "MyChar")
-        : AActor(InName)
-    {
-        ClassPrivate = StaticClass();
-    }
-
-    AMyCharacter(const std::string& InName, UClass* InClass, EObjectFlags InFlags)
-        : AActor(InName, InClass, InFlags)
-    {
-        ClassPrivate = InClass ? InClass : StaticClass();
-    }
+    // ★ Target：TObjectPtr<AMyCharacter>（Step 6 进阶）
+    //   - 内存布局等价裸指针：sizeof 不变、offsetof 仍能拿到字段位置
+    //   - 反射 / GC 不用动：FObjectProperty 在字段偏移上按 UObject** 读 8 字节，
+    //     单继承下 AMyCharacter* 与 UObject* 数值相等，引用追踪照样工作
+    UPROPERTY() TObjectPtr<AMyCharacter> Target = nullptr;
 };
+
+// ============================================================================
+//  反射注册块 —— 相当于 UHT 生成的 XXX.generated.cpp
+// ----------------------------------------------------------------------------
+//  为什么这一坨没法像 StaticClass()/构造函数那样被 GENERATED_BODY 一并吃掉？
+//  因为预处理器【看不见一个类有哪些成员字段】。真 UE 靠 UnrealHeaderTool 扫描
+//  .h 里的 UPROPERTY 标记，自动生成下面这些注册代码。我们没有 UHT，就把它
+//  半自动地手写在这里：BEGIN_CLASS/END_CLASS 展开 StaticClass() 骨架，
+//  ADD_PROPERTY 把"类型 + 字段名"翻译成 new FXxxProperty(name, offsetof(...))。
+//
+//  ★ 对比一下 ADD_PROPERTY 帮我们省掉了什么：
+//        手写: Instance.AddProperty(new FIntProperty("Health",
+//                                       offsetof(AMyCharacter, Health)));
+//        宏  : ADD_PROPERTY(FIntProperty, Health)
+//    字段名不再需要写两遍（字符串一次 + offsetof 一次），也不会出现"字符串写
+//    'Helth' 但 offsetof 写对了"这种对不上的低级错误。
+// ============================================================================
+
+// AActor 没有任何字段/函数，注册块是空的（但 StaticClass() 定义仍要展开出来）。
+BEGIN_CLASS(AActor, UObject)
+END_CLASS()
+
+BEGIN_CLASS(AMyCharacter, AActor)
+    // ── 字段反射（Step 4）：ADD_PROPERTY 用掉了 ThisClass（= AMyCharacter）──
+    ADD_PROPERTY(FIntProperty,    Health)
+    ADD_PROPERTY(FFloatProperty,  Speed)
+    ADD_PROPERTY(FStrProperty,    DisplayName)
+    ADD_PROPERTY(FObjectProperty, Target)
+
+    // ── 函数反射（Step 8）──────────────────────────────────────────────
+    //   注意：这里【故意保持手写】。UFunction 的实现体是业务逻辑 lambda，
+    //   不是样板 —— 宏不该也无法代劳。BEGIN_CLASS/END_CLASS 之间就是普通
+    //   C++，可以直接用捕获进来的 Instance 注册函数。这划清了"宏吃样板、
+    //   不吃逻辑"的边界。
+    //
+    // 场景 A: BlueprintCallable —— C++ 实现，蓝图可调用
+    // Parms 布局：struct { int32_t Damage; float Multiplier; }
+    {
+        auto* F = new UFunction("TakeDamage", FUNC_BlueprintCallable);
+        F->AddParam(new FIntProperty  ("Damage",     0));
+        F->AddParam(new FFloatProperty("Multiplier", sizeof(int32_t)));
+        F->BindNative([](UObject* Ctx, void* Parms) {
+            auto*   Self = static_cast<AMyCharacter*>(Ctx);
+            auto*   P    = static_cast<uint8_t*>(Parms);
+            int32_t Dmg  = *reinterpret_cast<int32_t*>(P);
+            float   Mul  = *reinterpret_cast<float*>  (P + sizeof(int32_t));
+            int32_t Real = static_cast<int32_t>(Dmg * Mul);
+            Self->Health -= Real;
+            std::cout << "  [TakeDamage] " << Self->GetName()
+                      << "  damage=" << Dmg
+                      << " * " << Mul << " = " << Real
+                      << "  -> Health=" << Self->Health << "\n";
+        });
+        Instance.AddFunction(F);
+    }
+
+    // 场景 B: BlueprintImplementableEvent —— C++ 声明，蓝图实现
+    {
+        auto* F = new UFunction("OnDeath", FUNC_BlueprintImplementableEvent);
+        // 故意不 BindNative —— 演示"未实现"时的警告
+        Instance.AddFunction(F);
+    }
+
+    // 场景 C: BlueprintNativeEvent —— C++ 有默认实现，蓝图可覆盖
+    {
+        auto* F = new UFunction("OnHit", FUNC_BlueprintNativeEvent);
+        F->AddParam(new FFloatProperty("ImpulseStrength", 0));
+        F->BindNative([](UObject* Ctx, void* Parms) {
+            auto* Self     = static_cast<AMyCharacter*>(Ctx);
+            float Impulse  = *static_cast<float*>(Parms);
+            std::cout << "  [OnHit C++ default] " << Self->GetName()
+                      << "  impulse=" << Impulse << "\n";
+        });
+        Instance.AddFunction(F);
+    }
+END_CLASS()
 
 // ============================================================================
 int main()

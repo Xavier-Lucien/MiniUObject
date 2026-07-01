@@ -58,12 +58,16 @@ PowerShell 偶尔会截断长输出，看完整输出用：
 
 `TObjectPtr<T>`（`TObjectPtr.h`）是类型安全的指针包装（sizeof 等于裸指针、零运行期开销、SFINAE 控制派生→基类转换），有完整模板教学注释。
 
-## 写新类的固定套路（没有宏，全手写）
+## 写新类的套路（Step 9 起：用宏）
 
-所有派生类都要**手写 `StaticClass()` 并手写属性注册**。`main.cpp` 里的 `AActor` / `AMyCharacter` 是范本：
+Step 9 引入 `ObjectMacros.h`（UCLASS / GENERATED_BODY 宏包装）后，`main.cpp` 里的 `AActor` / `AMyCharacter` 是范本：
 
-- `StaticClass()` 内 `static UClass Instance("名字", 父类::StaticClass(), &MakeDefaultClassConstructor<本类>)`，首次调用时用 `AddProperty(new FXxxProperty("字段名", offsetof(本类, 字段)))` 注册字段。
-- **构造函数尾部要 `ClassPrivate = StaticClass();`** 纠正基类 ctor 钉死的 ClassPrivate（这是已知坑：基类构造时动态类型还停在基类层）。同时提供 CDO 路径的 `(Name, Class, Flags)` ctor 重载。
+- 类体内：`UCLASS()` 空标记宏 + `GENERATED_BODY(本类, 父类)`（消除 `typedef Super` / `StaticClass()` 声明 / 两条构造函数样板），字段用 `UPROPERTY()` 空标记宏修饰。
+- 文件作用域（类定义之后，相当于 UHT 生成的 `.generated.cpp`）：`BEGIN_CLASS(本类, 父类)` … `END_CLASS()` 展开 `StaticClass()` 定义，中间用 `ADD_PROPERTY(FXxxProperty, 字段名)` 注册字段；函数注册（`UFunction` + `BindNative` 等）**保持手写**，因为实现体是业务逻辑不是样板。
+- **不再需要**手写 `ClassPrivate = StaticClass()` 纠正 —— `GENERATED_BODY` 的普通构造路径把本类 `StaticClass()` 沿三参链传到底，`ClassPrivate` 从一开始就正确（Step 9 根治了这个历史坑）。
+- **关键边界**：宏只消除声明/定义样板；「枚举字段」预处理器办不到，真 UE 靠 UnrealHeaderTool 生成注册代码，我们没有 UHT 所以 `BEGIN_CLASS` 块是半自动手写。修改宏时务必保持 `ObjectMacros.h` 里讲清这条边界的注释密度。
+
+> 注：UClass / UObject 自身**不用宏**（它们要手写 `FReflectionBootstrap` 解决鸡生蛋），宏只用于普通用户派生类。
 
 ## 对照真实引擎源码
 
