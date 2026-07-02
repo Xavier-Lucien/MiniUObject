@@ -60,14 +60,18 @@ PowerShell 偶尔会截断长输出，看完整输出用：
 
 `TObjectPtr<T>`（`TObjectPtr.h`）是类型安全的指针包装（sizeof 等于裸指针、零运行期开销、SFINAE 控制派生→基类转换），有完整模板教学注释。
 
-## 写新类的套路（Step 9 起：用宏）
+## 写新类的套路（Step 11 起：宏 + UHT）
 
-Step 9 引入 `ObjectMacros.h`（UCLASS / GENERATED_BODY 宏包装）后，`main.cpp` 里的 `AActor` / `AMyCharacter` 是范本：
+游戏类（如 `AActor` / `AMyCharacter`）现在定义在 **头文件**（范本 `GameClasses.h`），由 MiniUBT 的 UHT 生成注册代码：
 
-- 类体内：`UCLASS()` 空标记宏 + `GENERATED_BODY(本类, 父类)`（消除 `typedef Super` / `StaticClass()` 声明 / 两条构造函数样板），字段用 `UPROPERTY()` 空标记宏修饰。
-- 文件作用域（类定义之后，相当于 UHT 生成的 `.generated.cpp`）：`BEGIN_CLASS(本类, 父类)` … `END_CLASS()` 展开 `StaticClass()` 定义，中间用 `ADD_PROPERTY(FXxxProperty, 字段名)` 注册字段；函数注册（`UFunction` + `BindNative` 等）**保持手写**，因为实现体是业务逻辑不是样板。
-- **不再需要**手写 `ClassPrivate = StaticClass()` 纠正 —— `GENERATED_BODY` 的普通构造路径把本类 `StaticClass()` 沿三参链传到底，`ClassPrivate` 从一开始就正确（Step 9 根治了这个历史坑）。
-- **关键边界**：宏只消除声明/定义样板；「枚举字段」预处理器办不到，真 UE 靠 UnrealHeaderTool 生成注册代码，我们没有 UHT 所以 `BEGIN_CLASS` 块是半自动手写。修改宏时务必保持 `ObjectMacros.h` 里讲清这条边界的注释密度。
+- 头文件里：`UCLASS()` 空标记宏 + 【无参】`GENERATED_BODY()`（Step 9 还要写 `GENERATED_BODY(本类,父类)`，Step 11 靠 UHT 无参化），字段用 `UPROPERTY()` 标记。
+- 头文件末尾、类定义**之前**必须 `#include "<本头>.generated.h"`（UHT 生成，提供无参 `GENERATED_BODY()` 真身；见 `ObjectMacros.h` 的 `__LINE__` 拼接机制）。
+- `StaticClass()` 定义 + 属性注册**不再手写** —— UHT 扫描 `UPROPERTY` 生成到 `<本头>.gen.cpp`（`BEGIN_CLASS/ADD_PROPERTY/END_CLASS` 已退役）。
+- **函数注册仍手写**：给 `RegisterClassFunctions<本类>(UClass&)` 写显式特化（声明放头文件、定义放 `.cpp`），因为 UFunction 的实现体是业务逻辑不是样板。
+- **不再需要**手写 `ClassPrivate = StaticClass()` 纠正（Step 9 起 `GENERATED_BODY` 已根治该坑）。
+- **关键边界**：UHT 生成"枚举字段"这半（属性注册 + 无参样板），函数实现体等业务逻辑仍手写 —— 精确对应真 UE。
+
+> ⚠️ **构建绑定 UHT**：Step 11 起本工程依赖 UHT 生成物（`*.generated.h` / `*.gen.cpp`），**必须由 MiniUBT 构建**（`dotnet run --project src/MiniUBT`），裸 CMake 不再自足。`CoreUObjectAPI.h` 的 `COREUOBJECT_API` 现在是三态：定义 `COREUOBJECT_EXPORTS`→导出、`COREUOBJECT_IMPORTS`→导入、都不定义→空（MiniUBT 单体构建走这条）。
 
 > 注：UClass / UObject 自身**不用宏**（它们要手写 `FReflectionBootstrap` 解决鸡生蛋），宏只用于普通用户派生类。
 

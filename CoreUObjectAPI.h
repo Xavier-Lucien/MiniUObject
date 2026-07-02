@@ -44,19 +44,30 @@
 //    - 其它平台（Linux/macOS 的 GCC/Clang）：用 visibility("default")
 //      —— .so/.dylib 默认导出所有符号，标注 default 可见性即可（配合
 //         -fvisibility=hidden 时尤其需要）。import 侧无需特殊标注，留空。
+//
+//  ★ 三态（Step 11 起）——这是支持"单体(monolithic)构建"的关键：
+//      COREUOBJECT_EXPORTS 定义 -> 导出（正在编译 CoreUObject 动态库自身）
+//      COREUOBJECT_IMPORTS 定义 -> 导入（正在用这个动态库，如 CMake 双 target 的 main）
+//      两者都没定义        -> 【留空】（单体构建：所有符号在同一个 exe 镜像里，
+//                                       既不导入也不导出）。
+//    MiniUBT 把整个工程编成单个 HelloUObject.exe（monolithic），两个宏都不定义，
+//    于是 COREUOBJECT_API 展开为空 —— 符号直接解析，不会出现"找 dll 里的 __imp_
+//    符号却没有 dll"的链接错误。真 UE 的 monolithic 构建同样把 <MODULE>_API 置空。
 // ----------------------------------------------------------------------------
-#if defined(_WIN32)
-#  ifdef COREUOBJECT_EXPORTS
-#    define COREUOBJECT_API __declspec(dllexport)   // 正在编译 dll 自身：导出
+#if defined(COREUOBJECT_EXPORTS)
+#  if defined(_WIN32)
+#    define COREUOBJECT_API __declspec(dllexport)
 #  else
-#    define COREUOBJECT_API __declspec(dllimport)   // 正在使用 dll：导入
-#  endif
-#else
-#  ifdef COREUOBJECT_EXPORTS
 #    define COREUOBJECT_API __attribute__((visibility("default")))
+#  endif
+#elif defined(COREUOBJECT_IMPORTS)
+#  if defined(_WIN32)
+#    define COREUOBJECT_API __declspec(dllimport)
 #  else
 #    define COREUOBJECT_API
 #  endif
+#else
+#  define COREUOBJECT_API   // 单体构建：既不导出也不导入
 #endif
 
 // ============================================================================

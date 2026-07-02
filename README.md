@@ -17,8 +17,11 @@
 | 8 ✓ | UFunction + ProcessEvent | C++ 和蓝图怎么互相调用？ |
 | 9 ✓ | UCLASS / GENERATED_BODY 宏包装 | 样板能不能用宏消掉？宏做不到的那一半靠谁？ |
 | 10 ✓ | 模块化 + XXX_API 跨 DLL 导出 | 引擎和游戏怎么拆成两个模块？符号怎么跨 DLL？ |
+| 11 ✓ | 接入 UHT（无参 GENERATED_BODY + 自动属性注册）| 样板里"枚举字段"那半，交给代码生成器 |
 
 **核心原则**：先把 UObject 的 5 个核心机制（UClass、GUObjectArray、FProperty、GC、序列化）用最朴素的方式做出来 —— 不引入任何宏。所有派生类都手写 `StaticClass()`、手写属性注册。**看清裸机制之后（Step 1–8），Step 9 才回头加宏 —— 这样才真正理解"宏在帮我做什么、又有哪一半它做不到"。**
+
+> ⚠️ **Step 11 起本工程依赖 UHT**：`GameClasses.h` 用【无参】`GENERATED_BODY()`，需要 UHT 生成的 `GameClasses.generated.h`/`GameClasses.gen.cpp` 才能编译。UHT 由姊妹项目 **MiniUBT** 提供，构建请走 `MiniUBT`（`dotnet run --project src/MiniUBT`），**裸 CMake 不再自足**（缺生成物会编译失败）。这正是真 UE 的现实：项目离不开 UBT/UHT。若想 checkout 到"纯 CMake 自足"的版本，回到 Step 10 的 commit。
 
 ### Step 6：简易 GC（Mark & Sweep）
 
@@ -175,5 +178,5 @@ cmd /c "main.exe & pause"                  # 用 cmd 跑，渲染最稳
 | 没有 `FObjectInitializer` | UE 真版用 `FObjectInitializer` 把 (Class, Outer, Name, Flags, Template) 包成对象传进 ClassConstructor，析构时还会触发 `PostConstructInit`（含 `InitProperties` + `PostInitProperties`）。我们 Step 5 把它简化成"普通函数指针 + NewObject 显式调用 CopyDefaultsFromCDO + PostInitProperties"，行为同构，省掉一个中间对象。 | 不打算修复——核心机制（CDO 拷贝 + PostInit）原理一致 |
 | 没有 `RF_ArchetypeObject` / `Archetype` / `SubobjectOverrides` | UE 真版除了 CDO 还有 Archetype（更通用的"模板对象"，蓝图实例化用）和 SubobjectOverrides（蓝图改子组件默认值）。这些都建立在 CDO 基础设施上。 | 超出 MiniUObject 范围 |
 | CDO 不参与"实例化子对象"（CPF_InstancedReference）| UE 真版 CDO 上的 UObject* 字段如果带 `CPF_InstancedReference` 标记，CopyCompleteValue 会自动深拷一份子对象（每个 Actor 都有自己的 Component）。我们 Step 5 只做指针浅拷贝（CDO 引用谁，新实例就引用谁）。 | 超出 MiniUObject 范围 |
-| 没有 `UCLASS / GENERATED_BODY` 宏 | ~~故意不引入，先看清裸机制~~ ✅ Step 9 已加入 | Step 9：`ObjectMacros.h` 用 `GENERATED_BODY` + `BEGIN_CLASS/ADD_PROPERTY/END_CLASS` 包住样板。但**属性注册无法完全自动化**（预处理器枚举不了字段），真 UE 靠 UnrealHeaderTool 代码生成，我们没有 UHT 故半自动手写注册块。 | ✅ Step 9 |
-| 没有 UnrealHeaderTool（UHT）代码生成器 | UE 的 `UPROPERTY` 标记靠 UHT 扫描 `.h` 生成 `.generated.cpp` 里的注册代码。我们无 UHT，用 `BEGIN_CLASS`/`ADD_PROPERTY` 手写等价物顶替。 | 不打算做——引入独立代码生成工具超出"用 C++ 讲清机制"的范围 |
+| 没有 `UCLASS / GENERATED_BODY` 宏 | ~~故意不引入~~ ✅ Step 9 加入（带参）→ ✅ Step 11 变【无参】 | Step 9 用带参 `GENERATED_BODY(本类,父类)` + 手写 `BEGIN_CLASS/ADD_PROPERTY/END_CLASS`；Step 11 接入 UHT 后 `GENERATED_BODY()` 变回无参、属性注册由 UHT 生成，手写注册块退役。 | ✅ Step 11 |
+| ~~没有 UnrealHeaderTool（UHT）代码生成器~~ ✅ Step 11 由 MiniUBT 提供 | Step 11 起姊妹项目 **MiniUBT** 里的 mini-UHT 在编译前扫描 `UCLASS/UPROPERTY`，生成 `<H>.generated.h`（无参 `GENERATED_BODY()` 真身）+ `<H>.gen.cpp`（属性注册）。代价：本工程从此**离不开 UHT**，须由 MiniUBT 构建。 | ✅ Step 11（MiniUBT）|

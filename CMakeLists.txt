@@ -80,6 +80,10 @@ target_compile_definitions(CoreUObject PRIVATE COREUOBJECT_EXPORTS)
 # ----------------------------------------------------------------------------
 add_executable(main "${CMAKE_SOURCE_DIR}/main.cpp")
 target_link_libraries(main PRIVATE CoreUObject)
+# Step 11：CoreUObjectAPI.h 默认态改为"空"（支持单体构建），所以 CMake 这条
+# 双 dll 路径下，消费方 main 必须显式声明"我在导入 dll"，否则跨 dll 访问全局
+# 变量 GUObjectArray 会失效。
+target_compile_definitions(main PRIVATE COREUOBJECT_IMPORTS)
 
 # ----------------------------------------------------------------------------
 # 严格警告 —— 学习项目尽早暴露隐式 bug（两个目标都要）

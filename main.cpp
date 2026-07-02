@@ -42,6 +42,7 @@
 #include "Serialization.h"
 #include "UFunction.h"    // Step 8
 #include "ObjectMacros.h" // Step 9：UCLASS / GENERATED_BODY 宏包装
+#include "GameClasses.h"  // Step 11：AActor / AMyCharacter 抽到头文件，供 UHT 扫描
 
 #include <iostream>
 #include <iomanip>
@@ -52,88 +53,20 @@
 #endif
 
 // ============================================================================
-//  派生类定义（Step 9：改用 UCLASS / GENERATED_BODY 宏）
+//  Step 11：类定义搬去 GameClasses.h，属性注册交给 UHT 自动生成
 // ----------------------------------------------------------------------------
-//  对照一下"手写时代"这个 AActor 长什么样（Step 6 版本）：
+//  AActor / AMyCharacter 现在定义在 GameClasses.h（用无参 GENERATED_BODY()）。
+//  它们的 StaticClass() 定义 + 属性注册，由 MiniUHT 扫描 UPROPERTY 后生成到
+//  GameClasses.gen.cpp —— 过去手写的 BEGIN_CLASS/ADD_PROPERTY/END_CLASS 整段消失了。
 //
-//      class AActor : public UObject
-//      {
-//      public:
-//          static UClass* StaticClass()
-//          {
-//              static UClass Instance("Actor", UObject::StaticClass(),
-//                                     &MakeDefaultClassConstructor<AActor>);
-//              return &Instance;
-//          }
-//          AActor(const std::string& InName = "Actor")
-//              : UObject(InName, StaticClass()) {}
-//          AActor(const std::string& InName, UClass* InClass, EObjectFlags InFlags)
-//              : UObject(InName, InClass, InFlags) {}
-//      };
-//
-//  现在 GENERATED_BODY 一行把上面那 10 行样板全吃掉了。AActor 没有字段，所以
-//  类体除了宏什么都不用写。UCLASS() 是空标记宏（真 UE 里给 UHT 扫描用）。
+//  唯一还需要"手写"的是【函数注册】：UFunction 的实现体是业务逻辑 lambda，不是
+//  样板，UHT 不代劳。所以在这里给 RegisterClassFunctions<AMyCharacter> 提供显式
+//  特化（声明见 GameClasses.h）。UHT 生成的 StaticClass() 会调用它。
+//  这精确对应真 UE：UHT 生成属性/函数【元数据】，函数【实现体】仍是你手写的 C++。
 // ============================================================================
-UCLASS()
-class AActor : public UObject
+template <>
+void RegisterClassFunctions<AMyCharacter>(UClass& Instance)
 {
-    GENERATED_BODY(AActor, UObject)
-};
-
-UCLASS()
-class AMyCharacter : public AActor
-{
-    GENERATED_BODY(AMyCharacter, AActor)
-
-public:
-    // UPROPERTY() 是空标记宏 —— 在真 UE 里它只是给 UHT 扫描的锚点，不产生代码。
-    // 字段值仍然是普通 C++ 成员，内存布局和不写反射时一模一样。真正的"注册"
-    // 发生在文件末尾的 BEGIN_CLASS(...) 块里（对应 UHT 生成的 .generated.cpp）。
-    UPROPERTY() int32_t     Health      = 100;
-    UPROPERTY() float       Speed       = 5.5f;
-    UPROPERTY() std::string DisplayName = "<unnamed>";
-
-    // ★ Target：TObjectPtr<AMyCharacter>（Step 6 进阶）
-    //   - 内存布局等价裸指针：sizeof 不变、offsetof 仍能拿到字段位置
-    //   - 反射 / GC 不用动：FObjectProperty 在字段偏移上按 UObject** 读 8 字节，
-    //     单继承下 AMyCharacter* 与 UObject* 数值相等，引用追踪照样工作
-    UPROPERTY() TObjectPtr<AMyCharacter> Target = nullptr;
-};
-
-// ============================================================================
-//  反射注册块 —— 相当于 UHT 生成的 XXX.generated.cpp
-// ----------------------------------------------------------------------------
-//  为什么这一坨没法像 StaticClass()/构造函数那样被 GENERATED_BODY 一并吃掉？
-//  因为预处理器【看不见一个类有哪些成员字段】。真 UE 靠 UnrealHeaderTool 扫描
-//  .h 里的 UPROPERTY 标记，自动生成下面这些注册代码。我们没有 UHT，就把它
-//  半自动地手写在这里：BEGIN_CLASS/END_CLASS 展开 StaticClass() 骨架，
-//  ADD_PROPERTY 把"类型 + 字段名"翻译成 new FXxxProperty(name, offsetof(...))。
-//
-//  ★ 对比一下 ADD_PROPERTY 帮我们省掉了什么：
-//        手写: Instance.AddProperty(new FIntProperty("Health",
-//                                       offsetof(AMyCharacter, Health)));
-//        宏  : ADD_PROPERTY(FIntProperty, Health)
-//    字段名不再需要写两遍（字符串一次 + offsetof 一次），也不会出现"字符串写
-//    'Helth' 但 offsetof 写对了"这种对不上的低级错误。
-// ============================================================================
-
-// AActor 没有任何字段/函数，注册块是空的（但 StaticClass() 定义仍要展开出来）。
-BEGIN_CLASS(AActor, UObject)
-END_CLASS()
-
-BEGIN_CLASS(AMyCharacter, AActor)
-    // ── 字段反射（Step 4）：ADD_PROPERTY 用掉了 ThisClass（= AMyCharacter）──
-    ADD_PROPERTY(FIntProperty,    Health)
-    ADD_PROPERTY(FFloatProperty,  Speed)
-    ADD_PROPERTY(FStrProperty,    DisplayName)
-    ADD_PROPERTY(FObjectProperty, Target)
-
-    // ── 函数反射（Step 8）──────────────────────────────────────────────
-    //   注意：这里【故意保持手写】。UFunction 的实现体是业务逻辑 lambda，
-    //   不是样板 —— 宏不该也无法代劳。BEGIN_CLASS/END_CLASS 之间就是普通
-    //   C++，可以直接用捕获进来的 Instance 注册函数。这划清了"宏吃样板、
-    //   不吃逻辑"的边界。
-    //
     // 场景 A: BlueprintCallable —— C++ 实现，蓝图可调用
     // Parms 布局：struct { int32_t Damage; float Multiplier; }
     {
@@ -174,7 +107,7 @@ BEGIN_CLASS(AMyCharacter, AActor)
         });
         Instance.AddFunction(F);
     }
-END_CLASS()
+}
 
 // ============================================================================
 int main()
